@@ -1,5 +1,5 @@
 //! 公開されているONNXの重みを、値はそのまま、計算する順に並べ直して持つ。
-use crate::kernel::NR;
+use crate::kernel::{self, NR, Panel};
 use crate::memory::Buffer;
 use crate::onnx::{self, Graph, Tensor};
 use crate::{Error, Result};
@@ -10,6 +10,8 @@ pub struct Matrix {
     pub outputs: usize,
     /// [`crate::kernel`] の並び。出力はNR、入力は4の倍数に切り上げ、余りは0
     panels: Buffer<[i8; 256]>,
+    /// パネルごとの [`Panel::peaks`]
+    peaks: Vec<u8>,
     /// 出力ごとの重みの幅と、重みの合計。長さはNRの倍数
     pub scale: Vec<f32>,
     pub sums: Vec<i32>,
@@ -49,9 +51,13 @@ impl Matrix {
         self.outputs.div_ceil(NR)
     }
 
-    /// 1パネルぶんの重みの先頭。`groups() * 256` バイト続く
-    pub fn panel(&self, n: usize) -> *const i8 {
-        self.panels[n * self.groups()..][..self.groups()].as_ptr().cast()
+    pub fn panel(&self, n: usize) -> Panel {
+        let groups = self.groups();
+        Panel {
+            w: self.panels[n * groups..][..groups].as_ptr().cast(),
+            groups,
+            peaks: self.peaks[n * groups.next_multiple_of(8)..].as_ptr(),
+        }
     }
 
     fn new(graph: &Graph, name: &str) -> Result<Matrix> {
@@ -78,9 +84,14 @@ impl Matrix {
                 sums[o] += v;
             }
         }
+        let peaks = panels.chunks(groups).flat_map(|panel| {
+            let peaks = panel.iter().map(kernel::peak);
+            peaks.chain(std::iter::repeat_n(0, groups.next_multiple_of(8) - groups))
+        });
+        let peaks = peaks.collect();
         let scale =
             (0..padded).map(|o| if scale.len() == 1 { scale[0] } else { *scale.get(o).unwrap_or(&0.0) });
-        Ok(Matrix { inputs, outputs, panels, scale: scale.collect(), sums })
+        Ok(Matrix { inputs, outputs, panels, peaks, scale: scale.collect(), sums })
     }
 }
 

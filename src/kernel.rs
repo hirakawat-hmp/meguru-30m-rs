@@ -10,6 +10,16 @@ pub const NR: usize = 64;
 /// 1回に計算する行数の上限。CPUごとの [`Cpu::ROWS`] は、これ以下
 pub const ROWS: usize = 16;
 
+/// 1パネルの重み
+#[derive(Clone, Copy)]
+pub struct Panel {
+    /// `groups * 256` バイト
+    pub w: *const i8,
+    pub groups: usize,
+    /// 入力4個の組ごとに、同じ列で隣りあう2つの重みの、大きさの和の最大。8の倍数に切り上げた長さがある
+    pub peaks: *const u8,
+}
+
 /// 入力の数行と、出力の置き場
 #[derive(Clone, Copy)]
 pub struct Rows {
@@ -33,9 +43,9 @@ pub trait Cpu {
     /// 各行と、1パネルの重みの積和
     ///
     /// # Safety
-    /// CPUがこの型の命令に対応していて、`w` に `groups * 256` バイト、`r.x` の各行に `groups * 4` バイトあり、
+    /// CPUがこの型の命令に対応していて、`p` が [`Panel`] のとおりで、`r.x` の各行に `p.groups * 4` バイトあり、
     /// `r.out` に `r.rows` 行ぶん書けること。`r.rows` は1から `Self::ROWS`。
-    unsafe fn panel(w: *const i8, groups: usize, r: Rows);
+    unsafe fn panel(p: Panel, r: Rows);
 
     /// 1回ぶんの計算が終わったときに、各スレッドで呼ぶ。
     fn finish() {}
@@ -60,15 +70,15 @@ pub struct Portable;
 impl Cpu for Portable {
     type V = simd::Plain;
 
-    unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
+    unsafe fn panel(p: Panel, r: Rows) {
         for row in 0..r.rows {
             let mut acc = [0i32; NR];
-            for g in 0..groups {
+            for g in 0..p.groups {
                 // SAFETY: 呼び出し元が、この範囲を読めることを保証する。
                 let (x, w) = unsafe {
                     (
                         &*r.x.add(row * r.stride + g * 4).cast::<[u8; 4]>(),
-                        &*w.add(g * 256).cast::<[[i8; 4]; NR]>(),
+                        &*p.w.add(g * 256).cast::<[[i8; 4]; NR]>(),
                     )
                 };
                 for (acc, w) in acc.iter_mut().zip(w) {
@@ -84,7 +94,7 @@ impl Cpu for Portable {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use amx::{Amx, allow_amx};
 #[cfg(target_arch = "x86_64")]
-pub use x86::{Avx2, Vnni};
+pub use x86::{Avx2, AvxVnni, Vnni};
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -97,9 +107,9 @@ mod x86 {
     impl Cpu for Vnni {
         type V = simd::Wide;
 
-        unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
+        unsafe fn panel(p: Panel, r: Rows) {
             // SAFETY: 呼び出し元の約束をそのまま渡す。
-            unsafe { by_rows!(r, vnni(w, groups, r)) }
+            unsafe { by_rows!(r, vnni(p.w, p.groups, r)) }
         }
     }
 
@@ -143,66 +153,177 @@ mod x86 {
         }
     }
 
+    /// VNNIの256ビット版。AVX-512のない、最近のパソコン向けのCPUにある
+    pub struct AvxVnni;
+
+    impl Cpu for AvxVnni {
+        type V = simd::Ymm;
+
+        unsafe fn panel(p: Panel, r: Rows) {
+            // SAFETY: 呼び出し元の約束をそのまま渡す。
+            unsafe { by_rows!(r, avx_vnni(p.w, p.groups, r)) }
+        }
+    }
+
+    #[target_feature(enable = "avx2,avxvnni")]
+    unsafe fn avx_vnni<const R: usize>(w: *const i8, groups: usize, r: Rows) {
+        unsafe {
+            let x = |row: usize, g: usize| {
+                _mm256_set1_epi32(r.x.add(row * r.stride + g * 4).cast::<i32>().read_unaligned())
+            };
+            let load = |g: usize, c: usize| _mm256_loadu_si256(w.add(g * 256 + c * 32).cast());
+            let store = |row: usize, c: usize, v| {
+                _mm256_storeu_si256(r.out.add(row).cast::<i32>().add(c * 8).cast(), v);
+            };
+            if R == 1 {
+                let mut acc = [_mm256_setzero_si256(); 8];
+                for g in 0..groups {
+                    let x = x(0, g);
+                    for (c, acc) in acc.iter_mut().enumerate() {
+                        *acc = _mm256_dpbusd_avx_epi32(*acc, x, load(g, c));
+                    }
+                }
+                for (c, &acc) in acc.iter().enumerate() {
+                    store(0, c, acc);
+                }
+                return;
+            }
+            // 足し先がレジスタに収まるように、16列ずつ計算する。
+            for strip in (0..8).step_by(2) {
+                let mut acc = [[_mm256_setzero_si256(); 2]; R];
+                for g in 0..groups {
+                    let w = [load(g, strip), load(g, strip + 1)];
+                    for (row, acc) in acc.iter_mut().enumerate() {
+                        let x = x(row, g);
+                        for c in 0..2 {
+                            acc[c] = _mm256_dpbusd_avx_epi32(acc[c], x, w[c]);
+                        }
+                    }
+                }
+                for (row, acc) in acc.iter().enumerate() {
+                    for (c, &acc) in acc.iter().enumerate() {
+                        store(row, strip + c, acc);
+                    }
+                }
+            }
+        }
+    }
+
     pub struct Avx2;
 
     impl Cpu for Avx2 {
         type V = simd::Ymm;
 
-        const OFFSET: i32 = 128;
+        const ROWS: usize = 16;
 
-        unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
-            for row in 0..r.rows {
-                // SAFETY: 呼び出し元の約束をそのまま渡す。
-                unsafe { avx2(w, groups, r.x.add(row * r.stride), r.out.add(row).cast()) }
+        unsafe fn panel(p: Panel, r: Rows) {
+            // 重みがL1にあるうちに全部の行に使えるように、組を区切って進む。
+            for start in (0..p.groups).step_by(BLOCK) {
+                let block = start..p.groups.min(start + BLOCK);
+                for row in 0..r.rows {
+                    // SAFETY: 呼び出し元の約束をそのまま渡す。
+                    unsafe { avx2(p, block.clone(), r.x.add(row * r.stride), r.out.add(row).cast()) }
+                }
             }
         }
     }
 
-    /// 16ビットで頭打ちになる `vpmaddubsw` を、頭打ちにならない範囲で使う。
+    /// 一度に進む組の数。重みは16 KB
+    const BLOCK: usize = 64;
+
+    /// 8ビットのマスクから、立っている位置を前に詰めた並び
+    static PICK: [[u32; 8]; 256] = {
+        let mut pick = [[0; 8]; 256];
+        let mut mask = 0;
+        while mask < 256 {
+            let (mut bit, mut n) = (0, 0);
+            while bit < 8 {
+                if mask >> bit & 1 == 1 {
+                    pick[mask][n] = bit;
+                    n += 1;
+                }
+                bit += 1;
+            }
+            mask += 1;
+        }
+        pick
+    };
+
+    /// 2つの積の和が16ビットで頭打ちになる `vpmaddubsw` を、頭打ちにならない範囲で使う。
     ///
-    /// 入力から128を引いて、大きさ(0から128)と符号に分け、符号は重みのほうにビット反転で付ける。大きさの上限が
-    /// 半分になるので、2つの積の和は16ビットに収まる。`-w` ではなく `!w = -w - 1` を掛けた分のずれは、入力だけで
-    /// 決まるので、最後にまとめて足す。重みが-128でないことは、読み込みのときに確かめている。
-    #[target_feature(enable = "avx2")]
-    unsafe fn avx2(w: *const i8, groups: usize, x: *const u8, out: *mut i32) {
-        /// 入力をまとめて分ける単位。1レジスタ分
+    /// 入力と重みの大きさから、頭打ちになりうる組だけを選び、入力を半分ずつに分けて2回掛ける。半分の入力は128以下、
+    /// 重み2つの大きさの和は254以下なので、かならず16ビットに収まる。
+    #[target_feature(enable = "avx2,popcnt")]
+    unsafe fn avx2(p: Panel, block: std::ops::Range<usize>, x: *const u8, out: *mut i32) {
+        /// 入力をまとめて調べる単位。1レジスタ分
         const STEP: usize = 8;
         unsafe {
             let ones = _mm256_set1_epi16(1);
             let mut acc = [_mm256_setzero_si256(); 8];
-            let mut fix = _mm256_setzero_si256();
-            for start in (0..groups).step_by(STEP) {
-                let n = STEP.min(groups - start);
-                let mut part = [128u8; STEP * 4];
-                x.add(start * 4).copy_to_nonoverlapping(part.as_mut_ptr(), n * 4);
-                let v = _mm256_xor_si256(_mm256_loadu_si256(part.as_ptr().cast()), _mm256_set1_epi8(-128));
-                let (size, minus) = (_mm256_abs_epi8(v), _mm256_cmpgt_epi8(_mm256_setzero_si256(), v));
-                let less = _mm256_sad_epu8(_mm256_and_si256(size, minus), _mm256_setzero_si256());
-                fix = _mm256_add_epi64(fix, less);
-                let (mut sizes, mut signs) = ([0i32; STEP], [0i32; STEP]);
-                _mm256_storeu_si256(sizes.as_mut_ptr().cast(), size);
-                _mm256_storeu_si256(signs.as_mut_ptr().cast(), minus);
-                for g in 0..n {
-                    let (size, sign) = (_mm256_set1_epi32(sizes[g]), _mm256_set1_epi32(signs[g]));
-                    let w = w.add((start + g) * 256);
+            // 組の番号は、レジスタが足りないので、配列を通して渡す。
+            let add = |acc: &mut [__m256i; 8], x: i32, w: *const i8| {
+                let x = _mm256_set1_epi32(x);
+                for (c, acc) in acc.iter_mut().enumerate() {
+                    let pairs = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(c * 32).cast()));
+                    *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(pairs, ones));
+                }
+            };
+            let (mut again, mut places, mut count) = ([0i32; BLOCK + STEP], [0i32; BLOCK + STEP], 0);
+            for start in block.clone().step_by(STEP) {
+                let n = STEP.min(block.end - start);
+                let v = if n == STEP {
+                    _mm256_loadu_si256(x.add(start * 4).cast())
+                } else {
+                    let mut part = [0u8; STEP * 4];
+                    x.add(start * 4).copy_to_nonoverlapping(part.as_mut_ptr(), n * 4);
+                    _mm256_loadu_si256(part.as_ptr().cast())
+                };
+                let top = _mm256_max_epu8(v, _mm256_srli_epi32::<16>(v));
+                let top = _mm256_max_epu8(top, _mm256_srli_epi32::<8>(top));
+                let top = _mm256_and_si256(top, _mm256_set1_epi32(255));
+                let peaks = _mm256_cvtepu8_epi32(_mm_loadl_epi64(p.peaks.add(start).cast()));
+                let over = _mm256_cmpgt_epi32(_mm256_madd_epi16(top, peaks), _mm256_set1_epi32(32767));
+                let half = _mm256_and_si256(_mm256_srli_epi16::<1>(v), _mm256_set1_epi8(127));
+                let first = _mm256_sub_epi8(v, _mm256_and_si256(half, over));
+
+                let mask = _mm256_movemask_ps(_mm256_castsi256_ps(over)) as usize;
+                let pick = _mm256_loadu_si256(PICK[mask].as_ptr().cast());
+                let place = _mm256_add_epi32(pick, _mm256_set1_epi32(start as i32));
+                let to = |v: &mut [i32; BLOCK + STEP]| v.as_mut_ptr().add(count).cast();
+                _mm256_storeu_si256(to(&mut again), _mm256_permutevar8x32_epi32(half, pick));
+                _mm256_storeu_si256(to(&mut places), place);
+                count += mask.count_ones() as usize;
+
+                let mut firsts = [0i32; STEP];
+                _mm256_storeu_si256(firsts.as_mut_ptr().cast(), first);
+                for (g, &x) in firsts[..n].iter().enumerate() {
+                    let w = p.w.add((start + g) * 256);
                     for line in 0..4 {
                         // まだ使わない重みの場所なので、領域の外を指してもよい。
                         _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(2048 + line * 64));
                     }
-                    for (c, acc) in acc.iter_mut().enumerate() {
-                        let w = _mm256_xor_si256(sign, _mm256_loadu_si256(w.add(c * 32).cast()));
-                        *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(_mm256_maddubs_epi16(size, w), ones));
-                    }
+                    add(&mut acc, x, w);
                 }
             }
-            let mut sums = [0i64; 4];
-            _mm256_storeu_si256(sums.as_mut_ptr().cast(), fix);
-            let fix = _mm256_set1_epi32(sums.iter().sum::<i64>() as i32);
+            for (&x, &g) in again[..count].iter().zip(&places) {
+                add(&mut acc, x, p.w.add(g as usize * 256));
+            }
+            if block.start > 0 {
+                for (c, acc) in acc.iter_mut().enumerate() {
+                    *acc = _mm256_add_epi32(*acc, _mm256_loadu_si256(out.add(c * 8).cast()));
+                }
+            }
             for (c, &acc) in acc.iter().enumerate() {
-                _mm256_storeu_si256(out.add(c * 8).cast(), _mm256_add_epi32(acc, fix));
+                _mm256_storeu_si256(out.add(c * 8).cast(), acc);
             }
         }
     }
+}
+
+/// 重みの1組について、[`Panel::peaks`] の値を求める。
+pub fn peak(w: &[i8; 256]) -> u8 {
+    let pair = |w: &[i8; 2]| w[0].unsigned_abs() + w[1].unsigned_abs();
+    w.as_chunks().0.iter().map(pair).max().unwrap_or(0)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -226,14 +347,14 @@ mod arm {
         const OFFSET: i32 = 128;
         const ROWS: usize = 4;
 
-        unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
+        unsafe fn panel(p: Panel, r: Rows) {
             // SAFETY: 呼び出し元の約束をそのまま渡す。
             unsafe {
                 match r.rows {
-                    1 => one(w, groups, r.x, r.out.cast()),
-                    2 => dots::<2>(w, groups, r),
-                    3 => dots::<3>(w, groups, r),
-                    _ => dots::<4>(w, groups, r),
+                    1 => one(p.w, p.groups, r.x, r.out.cast()),
+                    2 => dots::<2>(p.w, p.groups, r),
+                    3 => dots::<3>(p.w, p.groups, r),
+                    _ => dots::<4>(p.w, p.groups, r),
                 }
             }
         }
@@ -248,15 +369,15 @@ mod arm {
         const OFFSET: i32 = 128;
         const ROWS: usize = 8;
 
-        unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
+        unsafe fn panel(p: Panel, r: Rows) {
             // SAFETY: 呼び出し元の約束をそのまま渡す。
             unsafe {
                 match r.rows {
-                    1 => one(w, groups, r.x, r.out.cast()),
-                    2 => pairs::<1>(w, groups, r),
-                    3 | 4 => pairs::<2>(w, groups, r),
-                    5 | 6 => pairs::<3>(w, groups, r),
-                    _ => pairs::<4>(w, groups, r),
+                    1 => one(p.w, p.groups, r.x, r.out.cast()),
+                    2 => pairs::<1>(p.w, p.groups, r),
+                    3 | 4 => pairs::<2>(p.w, p.groups, r),
+                    5 | 6 => pairs::<3>(p.w, p.groups, r),
+                    _ => pairs::<4>(p.w, p.groups, r),
                 }
             }
         }
@@ -435,22 +556,22 @@ mod amx {
 
         const ROWS: usize = 16;
 
-        unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
-            if r.rows < MIN || !groups.is_multiple_of(16) {
+        unsafe fn panel(p: Panel, r: Rows) {
+            if r.rows < MIN || !p.groups.is_multiple_of(16) {
                 let mut row = 0;
                 while row < r.rows {
                     let rows = (r.rows - row).min(Vnni::ROWS);
                     // SAFETY: 呼び出し元の約束の範囲を、数行ずつに分けただけ。
                     unsafe {
                         let part = Rows { x: r.x.add(row * r.stride), out: r.out.add(row), rows, ..r };
-                        Vnni::panel(w, groups, part);
+                        Vnni::panel(p, part);
                     }
                     row += rows;
                 }
                 return;
             }
             // SAFETY: 呼び出し元の約束をそのまま渡す。
-            unsafe { tiles(w, groups, r) }
+            unsafe { tiles(p.w, p.groups, r) }
         }
 
         fn finish() {
@@ -514,7 +635,7 @@ mod tests {
         };
         // 端の値だけの場合は、途中の計算がいちばん大きくなる。
         for extreme in [true, false] {
-            for groups in [1, 2, 7, 16, 32, 33] {
+            for groups in [1, 2, 7, 16, 32, 33, 515] {
                 for rows in 1..=C::ROWS {
                     let stride = groups * 4 + 3;
                     let x: Vec<u8> =
@@ -533,15 +654,12 @@ mod tests {
                         })
                         .map(|w| w.max(-127))
                         .collect();
+                    let mut peaks: Vec<u8> = w.as_chunks().0.iter().map(peak).collect();
+                    peaks.resize(groups.next_multiple_of(8), 0);
+                    let panel = Panel { w: w.as_ptr(), groups, peaks: peaks.as_ptr() };
                     let mut out = [[0; NR]; ROWS];
                     // SAFETY: 大きさは合っていて、呼び出し元が命令への対応を確かめた。
-                    unsafe {
-                        C::panel(
-                            w.as_ptr(),
-                            groups,
-                            Rows { x: x.as_ptr(), stride, rows, out: out.as_mut_ptr() },
-                        )
-                    };
+                    unsafe { C::panel(panel, Rows { x: x.as_ptr(), stride, rows, out: out.as_mut_ptr() }) };
                     C::finish();
                     for row in 0..rows {
                         for o in 0..NR {
@@ -566,6 +684,8 @@ mod tests {
                 Level::Portable => check::<Portable>("Portable"),
                 #[cfg(target_arch = "x86_64")]
                 Level::Avx2 => check::<Avx2>("Avx2"),
+                #[cfg(target_arch = "x86_64")]
+                Level::AvxVnni => check::<AvxVnni>("AvxVnni"),
                 #[cfg(target_arch = "x86_64")]
                 Level::Vnni => check::<Vnni>("Vnni"),
                 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

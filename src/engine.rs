@@ -62,6 +62,8 @@ pub enum Level {
     #[cfg(target_arch = "x86_64")]
     Avx2,
     #[cfg(target_arch = "x86_64")]
+    AvxVnni,
+    #[cfg(target_arch = "x86_64")]
     Vnni,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     Amx,
@@ -91,7 +93,10 @@ impl Level {
                 }
                 all.push(Level::Vnni);
             }
-            if avx2 {
+            if avx2 && is_x86_feature_detected!("avxvnni") {
+                all.push(Level::AvxVnni);
+            }
+            if avx2 && is_x86_feature_detected!("popcnt") {
                 all.push(Level::Avx2);
             }
         }
@@ -254,6 +259,8 @@ impl Session {
                 #[cfg(target_arch = "x86_64")]
                 Level::Avx2 => run_avx2(&pass, id),
                 #[cfg(target_arch = "x86_64")]
+                Level::AvxVnni => run_avx_vnni(&pass, id),
+                #[cfg(target_arch = "x86_64")]
                 Level::Vnni => run_vnni(&pass, id),
                 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
                 Level::Amx => run_amx(&pass, id),
@@ -285,6 +292,12 @@ unsafe fn run_amx(p: &Pass, id: usize) {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn run_avx2(p: &Pass, id: usize) {
     unsafe { run::<crate::kernel::Avx2>(p, id) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn run_avx_vnni(p: &Pass, id: usize) {
+    unsafe { run::<crate::kernel::AvxVnni>(p, id) }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -607,7 +620,7 @@ unsafe fn product<C: Cpu>(
         let rows = scales.len();
         let x = Rows { x: bytes[start * stride..].as_ptr(), stride, rows, out: acc.as_mut_ptr().cast() };
         // SAFETY: 大きさは確かめた。命令への対応は呼び出し元が保証する。
-        unsafe { C::panel(m.panel(panel), m.groups(), x) };
+        unsafe { C::panel(m.panel(panel), x) };
         for (row, (acc, &(scale, zero))) in acc.iter_mut().zip(scales).enumerate() {
             // SAFETY: panelがrows行ぶん書いた。
             let acc = unsafe { acc.assume_init_mut() };
