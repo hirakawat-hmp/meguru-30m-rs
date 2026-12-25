@@ -1,6 +1,6 @@
 //! 推論の本体。
 //!
-//! 全スレッドが同じ関数を同時に走り、出力の列を分け合って計算する。各層で4回だけ待ち合わせる。
+//! 全スレッドが同じ関数を同時に走り、出力の列を分け合って計算する。各層で5回だけ待ち合わせる。
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -24,6 +24,8 @@ pub struct Session {
     x: Vec<f32>,
     attention: Vec<f32>,
     hidden: Vec<f32>,
+    /// `hidden` を量子化したもの
+    bytes: Vec<u8>,
     logits: Vec<f32>,
     local: Vec<Local>,
 }
@@ -149,6 +151,7 @@ struct Pass<'a> {
     x: Shared<f32>,
     attention: Shared<f32>,
     hidden: Shared<f32>,
+    bytes: Shared<u8>,
     logits: Shared<f32>,
     local: Shared<Local>,
 }
@@ -173,6 +176,7 @@ impl Session {
             x: vec![],
             attention: vec![],
             hidden: vec![],
+            bytes: vec![],
             logits: vec![],
             local: (0..threads).map(|_| Local::default()).collect(),
             model,
@@ -229,7 +233,9 @@ impl Session {
         };
         grow(&mut self.x, n * d);
         grow(&mut self.attention, n * d);
-        grow(&mut self.hidden, n * m.layers.iter().map(|l| l.up.scale.len()).max().unwrap_or(0));
+        let hidden = n * m.layers.iter().map(|l| l.up.scale.len()).max().unwrap_or(0);
+        grow(&mut self.hidden, hidden);
+        self.bytes.resize(hidden.max(self.bytes.len()), 0);
         grow(&mut self.logits, wanted.len() * m.head.scale.len());
         for (x, &id) in self.x.chunks_exact_mut(d).zip(ids) {
             x.copy_from_slice(m.embedding(id));
@@ -248,6 +254,7 @@ impl Session {
             x: Shared::new(&mut self.x),
             attention: Shared::new(&mut self.attention),
             hidden: Shared::new(&mut self.hidden),
+            bytes: Shared::new(&mut self.bytes),
             logits: Shared::new(&mut self.logits),
             local: Shared::new(&mut self.local),
         };
@@ -447,15 +454,17 @@ unsafe fn layer<C: Cpu>(p: &Pass, me: &mut Local, id: usize, l: &Layer, slot: us
     }
     p.barrier.wait();
 
-    unsafe { gather::<C::V>(p, me, p.attention.get(0..n * d), d) };
-    unsafe { add::<C>(x, me, &l.o, mine.clone()) };
+    unsafe { agree(p, me) };
+    unsafe { quantize::<C::V>(&mut me.bytes, &me.scales, p.attention.get(0..n * d), d) };
+    unsafe { add::<C>(x, &me.bytes, &me.scales, &l.o, mine.clone()) };
     p.barrier.wait();
 
     unsafe { normalize::<C::V>(me, x.get(0..n * d), &l.norm[1], p.unit) };
     let hidden = l.up.scale.len();
     me.ranges.clear();
     me.ranges.resize(n, [0.0; 2]);
-    for panel in share(l.up.panels(), id, p.threads) {
+    let ups = share(l.up.panels(), id, p.threads);
+    for panel in ups.clone() {
         unsafe {
             let out = Gelu { out: &p.hidden, stride: hidden, start: panel * NR, ranges: &mut me.ranges };
             product::<C>(&l.up, &me.bytes, &me.scales, panel, out);
@@ -463,8 +472,14 @@ unsafe fn layer<C: Cpu>(p: &Pass, me: &mut Local, id: usize, l: &Layer, slot: us
     }
     p.barrier.wait();
 
-    unsafe { gather::<C::V>(p, me, p.hidden.get(0..n * hidden), hidden) };
-    unsafe { add::<C>(x, me, &l.down, mine) };
+    // 行ごとに広いので、量子化も自分の列だけにして分け合う。
+    unsafe { agree(p, me) };
+    for (row, &scale) in me.scales.iter().enumerate() {
+        let mine = row * hidden + ups.start * NR..row * hidden + ups.end * NR;
+        unsafe { math::quantize::<C::V>(p.hidden.get(mine.clone()), scale, p.bytes.get(mine)) };
+    }
+    p.barrier.wait();
+    unsafe { add::<C>(x, p.bytes.get(0..n * hidden), &me.scales, &l.down, mine) };
     p.barrier.wait();
 }
 
@@ -570,12 +585,11 @@ unsafe fn quantize<V: Simd>(bytes: &mut Vec<u8>, scales: &[(f32, i32)], x: &[f32
     }
 }
 
-/// 全員が分担して求めた `x` を量子化する。
+/// 全員が分担して求めた値の範囲から、量子化の幅を決めて `scales` に置く。
 ///
 /// # Safety
 /// 全員が `ranges` を書き終えて、待ち合わせたあとであること。
-#[inline(always)]
-unsafe fn gather<V: Simd>(p: &Pass, me: &mut Local, x: &[f32], d: usize) {
+unsafe fn agree(p: &Pass, me: &mut Local) {
     me.all.clear();
     me.all.resize(me.ranges.len(), [0.0; 2]);
     for id in 0..p.threads {
@@ -586,18 +600,23 @@ unsafe fn gather<V: Simd>(p: &Pass, me: &mut Local, x: &[f32], d: usize) {
         }
     }
     scales(&mut me.scales, &me.all, p.unit);
-    unsafe { quantize::<V>(&mut me.bytes, &me.scales, x, d) };
 }
 
 /// `x` の担当の列に、行列積を足す。
 #[inline(always)]
-unsafe fn add<C: Cpu>(x: &Shared<f32>, me: &Local, m: &Matrix, panels: Range<usize>) {
+unsafe fn add<C: Cpu>(
+    x: &Shared<f32>,
+    bytes: &[u8],
+    scales: &[(f32, i32)],
+    m: &Matrix,
+    panels: Range<usize>,
+) {
     let d = m.outputs;
     for panel in panels {
         // SAFETY: パネルごとに別の列。
         unsafe {
             let out = Add { out: x, stride: d, start: panel * NR };
-            product::<C>(m, &me.bytes, &me.scales, panel, out);
+            product::<C>(m, bytes, scales, panel, out);
         }
     }
 }
