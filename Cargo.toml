@@ -1,0 +1,19 @@
+[package]
+name = "meguru-30m-rs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "日本語の会話モデル Meguru-30M の高速な推論エンジン"
+repository = "https://github.com/hirakawat-hmp/meguru-30m-rs"
+publish = false
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-gencat", "unicode-perl"] }
+serde_json = "1"

@@ -1,0 +1,6 @@
+meguru-30m-rs
+Copyright 2026 hirakawa
+
+No model is part of this repository. scripts/fetch-models.sh downloads Meguru-30M-onnx
+(https://huggingface.co/alfredplpl/Meguru-30M-onnx) from its publisher, under the MIT License.
+tests/golden/ holds outputs of that model, made with ONNX Runtime.

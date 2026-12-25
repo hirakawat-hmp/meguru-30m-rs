@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64, os: ubuntu-latest }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          - { name: macOS Apple Silicon, os: macos-15 }
+          - { name: Windows x86-64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('scripts/fetch-models.sh') }}
+          enableCrossOsArchive: true
+      - run: scripts/fetch-models.sh
+      - run: cargo test --release --locked -- --include-ignored --nocapture
+      - name: Chat with the command
+        run: cargo run --release --locked -- -v --seed 1 "おはようございます！" "カリカリのベーコンは好きですか？"
+      # 仮想マシンなので、数字は目安
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Compare the speed with ONNX Runtime
+        run: |
+          pip install --quiet numpy onnxruntime==1.32.0
+          cargo build --release --locked --example bench
+          for round in 1 2 3; do
+            python bench/ort_bench.py --threads 1
+            for level in $(python -c "import platform; print(*{'arm64': ['dot'], 'aarch64': ['mmla', 'dot']}.get(platform.machine(), ['avx2']))"); do
+              LEVEL=$level target/release/examples/bench 1
+            done
+            target/release/examples/bench 1
+            target/release/examples/bench 3
+          done
