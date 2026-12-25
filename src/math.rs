@@ -423,6 +423,18 @@ mod tests {
     }
 
     #[test]
+    fn gelu_is_close() {
+        for n in -200_000..200_000 {
+            let v = n as f32 * 1e-4;
+            let x = f64::from(v);
+            let want = 0.5 * x * (1.0 + (0.7978845834732056 * (x + 0.044714998453855515 * x.powi(3))).tanh());
+            // SAFETY: Plainは特別な命令を使わない。
+            let got = unsafe { gelu(crate::simd::Plain::splat(v)).most() };
+            assert!((f64::from(got) - want).abs() < 1e-6 * want.abs().max(1.0), "{v}: {got} {want}");
+        }
+    }
+
+    #[test]
     fn attention_is_right_for_every_shape() {
         for level in Level::all() {
             // SAFETY: allは、このCPUが対応しているものだけを返す。
