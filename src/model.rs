@@ -65,6 +65,10 @@ impl Matrix {
         if get(graph, &format!("{base}_zero_point"))?.int()?.iter().any(|&z| z != 0) {
             return Err(Error::new(format!("{name} は、0の位置がずれた重みです")));
         }
+        if w.contains(&-128) {
+            // 計算を速くするため、大きさが127までであることを前提にしている。
+            return Err(Error::new(format!("{name} に-128があります")));
+        }
         let (groups, padded) = (inputs.div_ceil(4), outputs.next_multiple_of(NR));
         let mut panels = Buffer::<[i8; 256]>::new(groups * (padded / NR));
         let mut sums = vec![0; padded];
@@ -74,7 +78,8 @@ impl Matrix {
                 sums[o] += v;
             }
         }
-        let scale = (0..padded).map(|o| if scale.len() == 1 { scale[0] } else { *scale.get(o).unwrap_or(&0.0) });
+        let scale =
+            (0..padded).map(|o| if scale.len() == 1 { scale[0] } else { *scale.get(o).unwrap_or(&0.0) });
         Ok(Matrix { inputs, outputs, panels, scale: scale.collect(), sums })
     }
 }
@@ -115,9 +120,18 @@ impl Model {
             return Err(wrong());
         }
         let recur = (all.len() - 2) / loops.len();
-        let order = |n: usize| if n == 0 { 0 } else if n + 1 == all.len() { recur + 1 } else { 1 + (n - 1) % recur };
+        let order = |n: usize| {
+            if n == 0 {
+                0
+            } else if n + 1 == all.len() {
+                recur + 1
+            } else {
+                1 + (n - 1) % recur
+            }
+        };
         let first: Vec<_> = all[..=recur].iter().chain(all.last()).copied().collect();
-        if recur * loops.len() + 2 != all.len() || all.iter().enumerate().any(|(n, l)| *l != first[order(n)]) {
+        if recur * loops.len() + 2 != all.len() || all.iter().enumerate().any(|(n, l)| *l != first[order(n)])
+        {
             return Err(wrong());
         }
 
@@ -155,7 +169,8 @@ impl Model {
 
         let name = embedding.ok_or_else(wrong)?;
         let base = name.strip_suffix("_quantized").ok_or_else(wrong)?;
-        let (scale, zero) = (vector(&format!("{base}_scale"))?, get(graph, &format!("{base}_zero_point"))?.int()?);
+        let (scale, zero) =
+            (vector(&format!("{base}_scale"))?, get(graph, &format!("{base}_zero_point"))?.int()?);
         let (&[scale], &[zero]) = (scale.as_slice(), zero.as_slice()) else { return Err(shape(name)) };
         let table = get(graph, name)?;
         let embedding: Vec<_> = table.int()?.iter().map(|&v| (v - zero) as f32 * scale).collect();
@@ -164,17 +179,41 @@ impl Model {
         let ok = |m: &Matrix, i, o| m.inputs == i && m.outputs == o;
         let good = layers.iter().all(|l| {
             let hidden = l.up.outputs;
-            ok(&l.qkv, width, 3 * width) && ok(&l.o, width, width) && ok(&l.up, width, hidden)
-                && ok(&l.down, hidden, width) && l.norm.iter().all(|n| n.len() == width)
+            ok(&l.qkv, width, 3 * width)
+                && ok(&l.o, width, width)
+                && ok(&l.up, width, hidden)
+                && ok(&l.down, hidden, width)
+                && l.norm.iter().all(|n| n.len() == width)
         });
         // エンジンは、64列のパネル1枚に、ヘッドがちょうど1つか複数入ることを前提にしている。
-        if !good || !ok(&head, width, vocab) || norm.len() != width || loops.iter().any(|l| l.len() != width)
-            || width % NR != 0 || half == 0 || !(2 * half).is_multiple_of(crate::simd::L) || !NR.is_multiple_of(2 * half) || context % 16 != 0
-            || cos.len() != context * half || sin.len() != cos.len() || embedding.len() != vocab * width
+        if !good
+            || !ok(&head, width, vocab)
+            || norm.len() != width
+            || loops.iter().any(|l| l.len() != width)
+            || width % NR != 0
+            || half == 0
+            || !(2 * half).is_multiple_of(crate::simd::L)
+            || !NR.is_multiple_of(2 * half)
+            || context % 16 != 0
+            || cos.len() != context * half
+            || sin.len() != cos.len()
+            || embedding.len() != vocab * width
         {
             return Err(Error::new("重みの形が、Meguru-30Mと違います"));
         }
-        Ok(Model { vocab, width, context, head_width: 2 * half, layers, loops, norm, head, cos, sin, embedding })
+        Ok(Model {
+            vocab,
+            width,
+            context,
+            head_width: 2 * half,
+            layers,
+            loops,
+            norm,
+            head,
+            cos,
+            sin,
+            embedding,
+        })
     }
 
     pub fn embedding(&self, id: u32) -> &[f32] {

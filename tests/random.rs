@@ -35,6 +35,13 @@ fn matches_onnx_runtime() {
         s.truncate(13);
         let each: Vec<_> = s.feed_each(&ids).unwrap().map(<[f32]>::to_vec).collect();
         assert_eq!(one, each, "{level:?}");
+        // スレッドの数を変えても変わらない。
+        for threads in [2, 3, 8] {
+            let mut s = Session::with_level(model.clone(), threads, level);
+            s.feed(&calls[0]).unwrap();
+            let each: Vec<_> = s.feed_each(&ids).unwrap().map(<[f32]>::to_vec).collect();
+            assert_eq!(one, each, "{level:?} {threads}スレッド");
+        }
     }
 }
 

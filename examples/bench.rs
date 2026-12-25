@@ -37,7 +37,8 @@ fn main() {
     let ((a, b), (c, d)) = (stats(&mut prefill), stats(&mut decode));
     println!(
         "{{\"engine\": \"meguru-30m-rs\", \"threads\": {threads}, \"prefill_ms\": [{a:.3}, {b:.3}], \
-         \"decode_ms_per_token\": [{c:.3}, {d:.3}], \"tokens_per_s\": {:.1}}}",
-        1e3 / d
+         \"decode_ms_per_token\": [{c:.3}, {d:.3}], \"tokens_per_s\": {:.1}, \"best_s\": {:.6}}}",
+        1e3 / d,
+        c / 1e3
     );
 }

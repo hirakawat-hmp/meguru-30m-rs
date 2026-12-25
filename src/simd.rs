@@ -214,7 +214,9 @@ mod x86 {
         }
         #[inline(always)]
         unsafe fn round(self) -> Self {
-            Wide([unsafe { _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(self.0[0]) }])
+            Wide([unsafe {
+                _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(self.0[0])
+            }])
         }
         #[inline(always)]
         unsafe fn exp2(self) -> Self {
@@ -250,12 +252,23 @@ mod x86 {
                 // 1、2回目は128ビットの枠の中で、3、4回目は枠ごと入れ替えて足す。
                 let v = [
                     v[0].0[0], v[1].0[0], v[2].0[0], v[3].0[0], v[4].0[0], v[5].0[0], v[6].0[0], v[7].0[0],
-                    v[8].0[0], v[9].0[0], v[10].0[0], v[11].0[0], v[12].0[0], v[13].0[0], v[14].0[0], v[15].0[0],
+                    v[8].0[0], v[9].0[0], v[10].0[0], v[11].0[0], v[12].0[0], v[13].0[0], v[14].0[0],
+                    v[15].0[0],
                 ];
                 let v = fold!(v, 8, |a, b| _mm512_shuffle_ps::<0x88>(a, b), _mm512_shuffle_ps::<0xdd>(a, b));
                 let v = fold!(v, 4, |a, b| _mm512_shuffle_ps::<0x88>(a, b), _mm512_shuffle_ps::<0xdd>(a, b));
-                let v = fold!(v, 2, |a, b| _mm512_shuffle_f32x4::<0x88>(a, b), _mm512_shuffle_f32x4::<0xdd>(a, b));
-                let v = fold!(v, 1, |a, b| _mm512_shuffle_f32x4::<0x88>(a, b), _mm512_shuffle_f32x4::<0xdd>(a, b));
+                let v = fold!(
+                    v,
+                    2,
+                    |a, b| _mm512_shuffle_f32x4::<0x88>(a, b),
+                    _mm512_shuffle_f32x4::<0xdd>(a, b)
+                );
+                let v = fold!(
+                    v,
+                    1,
+                    |a, b| _mm512_shuffle_f32x4::<0x88>(a, b),
+                    _mm512_shuffle_f32x4::<0xdd>(a, b)
+                );
                 Wide(v)
             }
         }

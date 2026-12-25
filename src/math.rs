@@ -72,24 +72,29 @@ pub unsafe fn quantize<V: Simd>(x: &[f32], (s, zero): (f32, i32), out: &mut [u8]
     }
 }
 
+/// 定数。クロージャにすると、CPU向けの命令が展開されないことがある
+#[inline(always)]
+unsafe fn k<V: Simd>(v: f32) -> V {
+    unsafe { V::splat(v) }
+}
+
 /// GELUのtanh近似
 #[inline(always)]
 pub unsafe fn gelu<V: Simd>(v: V) -> V {
     unsafe {
-        let k = |v| V::splat(v);
-        let t = v.mul(v.mul(v)).mul(k(0.044714998453855515)).add(v).mul(k(0.7978845834732056));
-        let t = t.max(k(-9.0)).min(k(9.0));
+        let t = v.mul(v.mul(v)).mul(k::<V>(0.044714998453855515)).add(v).mul(k::<V>(0.7978845834732056));
+        let t = t.max(k::<V>(-9.0)).min(k::<V>(9.0));
         let q = t.mul(t);
-        let p = q.fma(k(-2.76076847742355e-16), k(2.00018790482477e-13));
-        let p = p.fma(q, k(-8.60467152213735e-11));
-        let p = p.fma(q, k(5.12229709037114e-08));
-        let p = p.fma(q, k(1.48572235717979e-05));
-        let p = p.fma(q, k(6.37261928875436e-04));
-        let p = p.fma(q, k(4.89352455891786e-03)).mul(t);
-        let d = q.fma(k(1.19825839466702e-06), k(1.18534705686654e-04));
-        let d = d.fma(q, k(2.26843463243900e-03));
-        let d = d.fma(q, k(4.89352518554385e-03));
-        v.mul(p.div(d).add(k(1.0))).mul(k(0.5))
+        let p = q.fma(k::<V>(-2.76076847742355e-16), k::<V>(2.00018790482477e-13));
+        let p = p.fma(q, k::<V>(-8.60467152213735e-11));
+        let p = p.fma(q, k::<V>(5.12229709037114e-08));
+        let p = p.fma(q, k::<V>(1.48572235717979e-05));
+        let p = p.fma(q, k::<V>(6.37261928875436e-04));
+        let p = p.fma(q, k::<V>(4.89352455891786e-03)).mul(t);
+        let d = q.fma(k::<V>(1.19825839466702e-06), k::<V>(1.18534705686654e-04));
+        let d = d.fma(q, k::<V>(2.26843463243900e-03));
+        let d = d.fma(q, k::<V>(4.89352518554385e-03));
+        v.mul(p.div(d).add(k::<V>(1.0))).mul(k::<V>(0.5))
     }
 }
 
@@ -97,17 +102,16 @@ pub unsafe fn gelu<V: Simd>(v: V) -> V {
 #[inline(always)]
 unsafe fn exp<V: Simd>(x: V) -> V {
     unsafe {
-        let k = |v| V::splat(v);
-        let x = x.max(k(-87.0));
-        let n = x.mul(k(std::f32::consts::LOG2_E)).round();
-        let r = n.fma(k(-0.693359375), x);
-        let r = n.fma(k(2.12194440e-4), r);
-        let p = r.fma(k(1.9875691500e-4), k(1.3981999507e-3));
-        let p = p.fma(r, k(8.3334519073e-3));
-        let p = p.fma(r, k(4.1665795894e-2));
-        let p = p.fma(r, k(1.6666665459e-1));
-        let p = p.fma(r, k(5.0000001201e-1));
-        p.fma(r.mul(r), r).add(k(1.0)).mul(n.exp2())
+        let x = x.max(k::<V>(-87.0));
+        let n = x.mul(k::<V>(std::f32::consts::LOG2_E)).round();
+        let r = n.fma(k::<V>(-0.693359375), x);
+        let r = n.fma(k::<V>(2.12194440e-4), r);
+        let p = r.fma(k::<V>(1.9875691500e-4), k::<V>(1.3981999507e-3));
+        let p = p.fma(r, k::<V>(8.3334519073e-3));
+        let p = p.fma(r, k::<V>(4.1665795894e-2));
+        let p = p.fma(r, k::<V>(1.6666665459e-1));
+        let p = p.fma(r, k::<V>(5.0000001201e-1));
+        p.fma(r.mul(r), r).add(k::<V>(1.0)).mul(n.exp2())
     }
 }
 
@@ -182,8 +186,8 @@ pub unsafe fn mix<V: Simd>(weights: &[f32], values: &[f32], out: &mut [f32]) -> 
             let mut acc = [V::splat(0.0); 4];
             for (t, &p) in weights.iter().enumerate() {
                 let (p, v) = (V::splat(p), values.as_ptr().add(t * w + start));
-                for i in 0..n {
-                    acc[i] = p.fma(V::load(v.add(i * L)), acc[i]);
+                for (i, acc) in acc[..n].iter_mut().enumerate() {
+                    *acc = p.fma(V::load(v.add(i * L)), *acc);
                 }
             }
             for (i, v) in acc[..n].iter().enumerate() {

@@ -194,17 +194,17 @@ impl Session {
     }
 
     fn pass(&mut self, ids: &[u32], unit: Unit, wanted: Range<usize>) -> Result<()> {
-        let m = &*self.model;
-        let (n, d) = (ids.len(), m.width);
-        if n == 0 {
+        if ids.is_empty() {
             return Err(Error::new("トークンがありません"));
         }
-        if self.len + n > m.context {
-            return Err(Error::new(format!("{}トークンを超えました", m.context)));
+        if self.len + ids.len() > self.model.context {
+            return Err(Error::new(format!("{}トークンを超えました", self.model.context)));
         }
-        if ids.iter().any(|&id| id as usize >= m.vocab) {
+        if ids.iter().any(|&id| id as usize >= self.model.vocab) {
             return Err(Error::new("語彙にないトークンです"));
         }
+        let m = &*self.model;
+        let (n, d) = (ids.len(), m.width);
         let grow = |v: &mut Vec<f32>, n| {
             if v.len() < n {
                 v.resize(n, 0.0);
@@ -284,139 +284,203 @@ unsafe fn run_dot(p: &Pass, id: usize) {
 #[inline(always)]
 unsafe fn run<C: Cpu>(p: &Pass, id: usize) {
     let (m, d) = (p.model, p.model.width);
-    let mine = |all: usize| all * id / p.threads..all * (id + 1) / p.threads;
     // SAFETY: Localは自分の番号のものだけを書き換える。ほかのスレッドがrangesを読むのは、待ち合わせのあと。
     let me = unsafe { &mut p.local.get(id..id + 1)[0] };
-    let w = m.head_width;
-    let units = d / NR;
-    me.normed.resize(p.n * d, 0.0);
-    me.scores.resize(m.context, 0.0);
-    me.qkv.resize(p.n * d * 3, 0.0);
-    let last = m.layers.len() - 1;
-    for slot in 0..m.depth() {
-        let recur = m.recur();
-        let l: &Layer = &m.layers[if slot == 0 { 0 } else if slot == m.depth() - 1 { last } else { 1 + (slot - 1) % recur }];
-        // SAFETY: xはどのスレッドも読むだけで、書くのは待ち合わせのあと。
-        let x = unsafe { p.x.get(0..p.n * d) };
-        let bias = if (1..m.depth() - 1).contains(&slot) && (slot - 1) % recur == 0 {
-            Some(&m.loops[(slot - 1) / recur])
-        } else {
-            None
+    let mine = share(d / NR, id, p.threads);
+    let (recur, last) = (m.recur(), m.depth() - 1);
+    for slot in 0..=last {
+        let l = match slot {
+            0 => 0,
+            _ if slot == last => m.layers.len() - 1,
+            _ => 1 + (slot - 1) % recur,
         };
-        // 繰り返しの最初に足す値は、担当の列だけを足して待ち合わせる。
-        if let Some(bias) = bias {
-            let r = mine(units);
-            for x in x.chunks_exact_mut(d) {
-                for (x, &b) in x[r.start * NR..r.end * NR].iter_mut().zip(&bias[r.start * NR..]) {
+        if l == 1 {
+            // 繰り返しの最初に、何回目かで決まる値を足す。
+            let bias = &m.loops[(slot - 1) / recur][mine.start * NR..mine.end * NR];
+            for row in 0..p.n {
+                // SAFETY: スレッドごとに別の列。
+                let x = unsafe { p.x.get(row * d + mine.start * NR..row * d + mine.end * NR) };
+                for (x, &b) in x.iter_mut().zip(bias) {
                     *x += b;
                 }
             }
             p.barrier.wait();
         }
-
-        unsafe { normalize::<C::V>(me, x, &l.norm[0], p.unit) };
-        let r = mine(units);
-        for u in r.clone() {
-            for part in 0..3 {
-                let out = Shared::new(&mut me.qkv);
-                // SAFETY: 自分の作業場所に書く。
-                unsafe {
-                    product::<C>(&l.qkv, &me.bytes, &me.scales, part * units + u, |row, y| {
-                        put(y, out.get(((row * units + u) * 3 + part) * NR..((row * units + u) * 3 + part + 1) * NR));
-                    })
-                };
-            }
-        }
-        let size = m.context * w;
-        me.ranges.clear();
-        me.ranges.resize(p.n, [0.0; 2]);
-        for head in r.start * NR / w..r.end * NR / w {
-            let at = (slot * d / w + head) * size;
-            // SAFETY: ヘッドごとに1つのスレッドだけが触る。
-            let (keys, values) = unsafe { (p.keys.get(at..at + size), p.values.get(at..at + size)) };
-            let (u, inner) = (head * w / NR, head * w % NR);
-            let place = |row: usize, part: usize| {
-                let at = ((row * units + u) * 3 + part) * NR + inner;
-                at..at + w
-            };
-            for row in 0..p.n {
-                let pos = p.start + row;
-                let (cos, sin) = (&m.cos[pos * w / 2..][..w / 2], &m.sin[pos * w / 2..][..w / 2]);
-                math::rope(&mut me.qkv[place(row, 0)], cos, sin);
-                math::rope(&mut me.qkv[place(row, 1)], cos, sin);
-                keys[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 1)]);
-                values[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 2)]);
-            }
-            for row in 0..p.n {
-                let len = p.start + row + 1;
-                let scores = &mut me.scores[..len.next_multiple_of(L)];
-                // SAFETY: ヘッドごとに別の列。
-                let range = unsafe {
-                    math::scores::<C::V>(&me.qkv[place(row, 0)], keys, scores);
-                    math::softmax::<C::V>(scores, len);
-                    let out = p.attention.get(row * d + head * w..row * d + (head + 1) * w);
-                    math::mix::<C::V>(&scores[..len], values, out)
-                };
-                me.ranges[row] = math::wider(me.ranges[row], range);
-            }
-        }
-        p.barrier.wait();
-
-        // SAFETY: 書く側は待ち合わせの前に終わっている。
-        unsafe { gather::<C::V>(p, me, p.attention.get(0..p.n * d), d) };
-        unsafe { add::<C>(p, me, &l.o, mine(units)) };
-        p.barrier.wait();
-
-        unsafe { normalize::<C::V>(me, x, &l.norm[1], p.unit) };
-        let hidden = l.up.scale.len();
-        me.ranges.clear();
-        me.ranges.resize(p.n, [0.0; 2]);
-        for panel in mine(l.up.panels()) {
-            // SAFETY: パネルごとに別の列。
-            unsafe {
-                product::<C>(&l.up, &me.bytes, &me.scales, panel, |row, y| {
-                    let mut range = math::Range::new();
-                    let out = p.hidden.get(row * hidden + panel * NR..row * hidden + (panel + 1) * NR);
-                    for (y, out) in y.iter().zip(out.as_chunks_mut::<L>().0) {
-                        let v = math::gelu(*y);
-                        v.store(out.as_mut_ptr());
-                        range.add(v);
-                    }
-                    me.ranges[row] = math::wider(me.ranges[row], range.get());
-                });
-            }
-        }
-        p.barrier.wait();
-
-        // SAFETY: 同上。
-        unsafe { gather::<C::V>(p, me, p.hidden.get(0..p.n * hidden), hidden) };
-        unsafe { add::<C>(p, me, &l.down, mine(units)) };
-        p.barrier.wait();
+        // SAFETY: 命令への対応は呼び出し元が保証し、全員が同じ層を同時に走る。
+        unsafe { layer::<C>(p, me, id, &m.layers[l], slot) };
     }
+    unsafe { head::<C>(p, me, id) };
+    C::finish();
+}
 
+// ここから下の関数は、CPU向けの命令を使えるように、かならず `run_*` の中に展開させる。クロージャは2か所から
+// 呼ぶと展開されず、命令が1つずつ関数呼び出しになって数倍遅くなるので、`C::V` を使う部分には使わない。
+
+/// 仕事のうち、`id` 番のスレッドの担当
+fn share(all: usize, id: usize, threads: usize) -> Range<usize> {
+    all * id / threads..all * (id + 1) / threads
+}
+
+/// logitsを求める。
+#[inline(always)]
+unsafe fn head<C: Cpu>(p: &Pass, me: &mut Local, id: usize) {
+    let (m, d) = (p.model, p.model.width);
     // SAFETY: 最後の待ち合わせのあとなので、xはもう誰も書かない。
     let x = unsafe { p.x.get(p.wanted.start * d..p.wanted.end * d) };
     // logitsは最後の行だけか、1行ごとの範囲で求めるので、いつも1行ごとでよい。
     unsafe { normalize::<C::V>(me, x, &m.norm, Unit::Each) };
-    let width = m.head.scale.len();
-    for panel in mine(m.head.panels()) {
+    for panel in share(m.head.panels(), id, p.threads) {
+        let out = Put { out: &p.logits, stride: m.head.scale.len(), start: panel * NR };
         // SAFETY: パネルごとに別の列。
-        unsafe {
-            product::<C>(&m.head, &me.bytes, &me.scales, panel, |row, y| {
-                put(y, p.logits.get(row * width + panel * NR..row * width + (panel + 1) * NR));
-            });
+        unsafe { product::<C>(&m.head, &me.bytes, &me.scales, panel, out) };
+    }
+}
+
+/// 1つの層に通す。`slot` は、繰り返しも数えた層の番号
+#[inline(always)]
+unsafe fn layer<C: Cpu>(p: &Pass, me: &mut Local, id: usize, l: &Layer, slot: usize) {
+    let (m, d, n, x) = (p.model, p.model.width, p.n, &p.x);
+    let (w, units) = (m.head_width, d / NR);
+    let mine = share(units, id, p.threads);
+    me.normed.resize(n * d, 0.0);
+    me.scores.resize(m.context, 0.0);
+    me.qkv.resize(n * d * 3, 0.0);
+
+    // SAFETY(以下すべて): 書く列はスレッドごとに別で、読むのは待ち合わせのあと。
+    unsafe { normalize::<C::V>(me, x.get(0..n * d), &l.norm[0], p.unit) };
+    for u in mine.clone() {
+        for part in 0..3 {
+            let out = Shared::new(&mut me.qkv);
+            unsafe {
+                let out = Put { out: &out, stride: units * 3 * NR, start: (u * 3 + part) * NR };
+                product::<C>(&l.qkv, &me.bytes, &me.scales, part * units + u, out)
+            };
         }
     }
-    C::finish();
+    let size = m.context * w;
+    me.ranges.clear();
+    me.ranges.resize(n, [0.0; 2]);
+    for head in mine.start * NR / w..mine.end * NR / w {
+        let at = (slot * d / w + head) * size;
+        // SAFETY: ヘッドごとに1つのスレッドだけが触る。
+        let (keys, values) = unsafe { (p.keys.get(at..at + size), p.values.get(at..at + size)) };
+        let (u, inner) = (head * w / NR, head * w % NR);
+        let place = |row: usize, part: usize| {
+            let at = ((row * units + u) * 3 + part) * NR + inner;
+            at..at + w
+        };
+        for row in 0..n {
+            let pos = p.start + row;
+            let (cos, sin) = (&m.cos[pos * w / 2..][..w / 2], &m.sin[pos * w / 2..][..w / 2]);
+            math::rope(&mut me.qkv[place(row, 0)], cos, sin);
+            math::rope(&mut me.qkv[place(row, 1)], cos, sin);
+            keys[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 1)]);
+            values[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 2)]);
+        }
+        for row in 0..n {
+            let len = p.start + row + 1;
+            let scores = &mut me.scores[..len.next_multiple_of(L)];
+            let range = unsafe {
+                math::scores::<C::V>(&me.qkv[place(row, 0)], keys, scores);
+                math::softmax::<C::V>(scores, len);
+                let out = p.attention.get(row * d + head * w..row * d + (head + 1) * w);
+                math::mix::<C::V>(&scores[..len], values, out)
+            };
+            me.ranges[row] = math::wider(me.ranges[row], range);
+        }
+    }
+    p.barrier.wait();
+
+    unsafe { gather::<C::V>(p, me, p.attention.get(0..n * d), d) };
+    unsafe { add::<C>(x, me, &l.o, mine.clone()) };
+    p.barrier.wait();
+
+    unsafe { normalize::<C::V>(me, x.get(0..n * d), &l.norm[1], p.unit) };
+    let hidden = l.up.scale.len();
+    me.ranges.clear();
+    me.ranges.resize(n, [0.0; 2]);
+    for panel in share(l.up.panels(), id, p.threads) {
+        unsafe {
+            let out = Gelu { out: &p.hidden, stride: hidden, start: panel * NR, ranges: &mut me.ranges };
+            product::<C>(&l.up, &me.bytes, &me.scales, panel, out);
+        }
+    }
+    p.barrier.wait();
+
+    unsafe { gather::<C::V>(p, me, p.hidden.get(0..n * hidden), hidden) };
+    unsafe { add::<C>(x, me, &l.down, mine) };
+    p.barrier.wait();
 }
 
 /// 1パネルぶんの積
 type Row<V> = [V; NR / L];
 
-#[inline(always)]
-unsafe fn put<V: Simd>(y: &Row<V>, out: &mut [f32]) {
-    for (y, out) in y.iter().zip(out.as_chunks_mut::<L>().0) {
-        unsafe { y.store(out.as_mut_ptr()) };
+/// 行列積の結果の使い道。書く場所は `start + row * stride` から
+trait Out<V> {
+    /// # Safety
+    /// CPUが `V` の命令に対応していて、ほかのスレッドが同じ場所に触らないこと。
+    unsafe fn row(&mut self, row: usize, y: &Row<V>);
+}
+
+/// そのまま書く
+struct Put<'a> {
+    out: &'a Shared<f32>,
+    stride: usize,
+    start: usize,
+}
+
+impl<V: Simd> Out<V> for Put<'_> {
+    #[inline(always)]
+    unsafe fn row(&mut self, row: usize, y: &Row<V>) {
+        let at = self.start + row * self.stride;
+        unsafe {
+            for (y, out) in y.iter().zip(self.out.get(at..at + NR).as_chunks_mut::<L>().0) {
+                y.store(out.as_mut_ptr());
+            }
+        }
+    }
+}
+
+/// 元の値に足す
+struct Add<'a> {
+    out: &'a Shared<f32>,
+    stride: usize,
+    start: usize,
+}
+
+impl<V: Simd> Out<V> for Add<'_> {
+    #[inline(always)]
+    unsafe fn row(&mut self, row: usize, y: &Row<V>) {
+        let at = self.start + row * self.stride;
+        unsafe {
+            for (y, out) in y.iter().zip(self.out.get(at..at + NR).as_chunks_mut::<L>().0) {
+                V::load(out.as_ptr()).add(*y).store(out.as_mut_ptr());
+            }
+        }
+    }
+}
+
+/// GELUをかけて書き、行ごとの最小と最大を広げる
+struct Gelu<'a> {
+    out: &'a Shared<f32>,
+    stride: usize,
+    start: usize,
+    ranges: &'a mut [[f32; 2]],
+}
+
+impl<V: Simd> Out<V> for Gelu<'_> {
+    #[inline(always)]
+    unsafe fn row(&mut self, row: usize, y: &Row<V>) {
+        let at = self.start + row * self.stride;
+        unsafe {
+            let mut range = math::Range::new();
+            for (y, out) in y.iter().zip(self.out.get(at..at + NR).as_chunks_mut::<L>().0) {
+                let v = math::gelu(*y);
+                v.store(out.as_mut_ptr());
+                range.add(v);
+            }
+            self.ranges[row] = math::wider(self.ranges[row], range.get());
+        }
     }
 }
 
@@ -457,7 +521,7 @@ unsafe fn quantize<V: Simd>(bytes: &mut Vec<u8>, scales: &[(f32, i32)], x: &[f32
 #[inline(always)]
 unsafe fn gather<V: Simd>(p: &Pass, me: &mut Local, x: &[f32], d: usize) {
     me.all.clear();
-    me.all.resize(p.n, [0.0; 2]);
+    me.all.resize(me.ranges.len(), [0.0; 2]);
     for id in 0..p.threads {
         // SAFETY: この間は、どのスレッドもrangesを書き換えない。
         let theirs = unsafe { &*std::ptr::addr_of!((*p.local.0.add(id)).ranges) };
@@ -471,17 +535,13 @@ unsafe fn gather<V: Simd>(p: &Pass, me: &mut Local, x: &[f32], d: usize) {
 
 /// `x` の担当の列に、行列積を足す。
 #[inline(always)]
-unsafe fn add<C: Cpu>(p: &Pass, me: &Local, m: &Matrix, panels: Range<usize>) {
+unsafe fn add<C: Cpu>(x: &Shared<f32>, me: &Local, m: &Matrix, panels: Range<usize>) {
     let d = m.outputs;
     for panel in panels {
         // SAFETY: パネルごとに別の列。
         unsafe {
-            product::<C>(m, &me.bytes, &me.scales, panel, |row, y| {
-                let x = p.x.get(row * d + panel * NR..row * d + (panel + 1) * NR);
-                for (y, x) in y.iter().zip(x.as_chunks_mut::<L>().0) {
-                    C::V::load(x.as_ptr()).add(*y).store(x.as_mut_ptr());
-                }
-            });
+            let out = Add { out: x, stride: d, start: panel * NR };
+            product::<C>(m, &me.bytes, &me.scales, panel, out);
         }
     }
 }
@@ -489,7 +549,11 @@ unsafe fn add<C: Cpu>(p: &Pass, me: &Local, m: &Matrix, panels: Range<usize>) {
 /// 全部の行と、1パネルの積を求め、行ごとに `out` に渡す。
 #[inline(always)]
 unsafe fn product<C: Cpu>(
-    m: &Matrix, bytes: &[u8], scales: &[(f32, i32)], panel: usize, mut out: impl FnMut(usize, &Row<C::V>),
+    m: &Matrix,
+    bytes: &[u8],
+    scales: &[(f32, i32)],
+    panel: usize,
+    mut out: impl Out<C::V>,
 ) {
     let stride = bytes.len() / scales.len();
     assert!(stride >= m.groups() * 4 && C::ROWS <= ROWS);
@@ -515,7 +579,7 @@ unsafe fn product<C: Cpu>(
                     let width = C::V::load(widths.as_ptr().add(i * L)).mul(C::V::splat(scale));
                     *y = C::V::load_i32(acc.as_ptr().add(i * L)).mul(width);
                 }
-                out(start + row, &y);
+                out.row(start + row, &y);
             }
         }
     }

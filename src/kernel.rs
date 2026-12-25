@@ -66,7 +66,10 @@ impl Cpu for Portable {
             for g in 0..groups {
                 // SAFETY: 呼び出し元が、この範囲を読めることを保証する。
                 let (x, w) = unsafe {
-                    (&*r.x.add(row * r.stride + g * 4).cast::<[u8; 4]>(), &*w.add(g * 256).cast::<[[i8; 4]; NR]>())
+                    (
+                        &*r.x.add(row * r.stride + g * 4).cast::<[u8; 4]>(),
+                        &*w.add(g * 256).cast::<[[i8; 4]; NR]>(),
+                    )
                 };
                 for (acc, w) in acc.iter_mut().zip(w) {
                     *acc += (0..4).map(|i| i32::from(x[i]) * i32::from(w[i])).sum::<i32>();
@@ -78,10 +81,10 @@ impl Cpu for Portable {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-pub use x86::{Avx2, Vnni};
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use amx::{Amx, allow_amx};
+#[cfg(target_arch = "x86_64")]
+pub use x86::{Avx2, Vnni};
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -109,28 +112,15 @@ mod x86 {
             if R == 1 {
                 // 1行だけだと足し先が4本で、前の足し算を待つことになる。偶数番と奇数番で足し先を分ける。
                 let mut acc = [[_mm512_setzero_si512(); 4]; 2];
-                for g in (0..groups & !1).step_by(2) {
-                    let (a, b) = (x(0, g), x(0, g + 1));
-                    let w = w.add(g * 256);
-                    _mm_prefetch::<_MM_HINT_T0>(w.add(1024));
-                    _mm_prefetch::<_MM_HINT_T0>(w.add(1088));
-                    _mm_prefetch::<_MM_HINT_T0>(w.add(1152));
-                    _mm_prefetch::<_MM_HINT_T0>(w.add(1216));
-                    for c in 0..4 {
-                        acc[0][c] = _mm512_dpbusd_epi32(acc[0][c], a, _mm512_loadu_si512(w.add(c * 64).cast()));
-                        acc[1][c] =
-                            _mm512_dpbusd_epi32(acc[1][c], b, _mm512_loadu_si512(w.add(256 + c * 64).cast()));
+                for g in 0..groups {
+                    let x = x(0, g);
+                    for (c, acc) in acc[g % 2].iter_mut().enumerate() {
+                        *acc =
+                            _mm512_dpbusd_epi32(*acc, x, _mm512_loadu_si512(w.add(g * 256 + c * 64).cast()));
                     }
                 }
-                if groups % 2 == 1 {
-                    let (a, w) = (x(0, groups - 1), w.add((groups - 1) * 256));
-                    for c in 0..4 {
-                        acc[0][c] = _mm512_dpbusd_epi32(acc[0][c], a, _mm512_loadu_si512(w.add(c * 64).cast()));
-                    }
-                }
-                for c in 0..4 {
-                    let sum = _mm512_add_epi32(acc[0][c], acc[1][c]);
-                    _mm512_storeu_si512(r.out.cast::<i32>().add(c * 16).cast(), sum);
+                for (c, (&a, &b)) in acc[0].iter().zip(&acc[1]).enumerate() {
+                    _mm512_storeu_si512(r.out.cast::<i32>().add(c * 16).cast(), _mm512_add_epi32(a, b));
                 }
                 return;
             }
@@ -158,37 +148,58 @@ mod x86 {
     impl Cpu for Avx2 {
         type V = simd::Ymm;
 
+        const OFFSET: i32 = 128;
+
         unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
             for row in 0..r.rows {
-                for half in 0..2 {
-                    // SAFETY: 呼び出し元の約束の範囲を、32列ずつに分けただけ。
-                    unsafe {
-                        let out = r.out.add(row).cast::<i32>().add(half * 32);
-                        avx2(w.add(half * 128), groups, r.x.add(row * r.stride), out);
-                    }
-                }
+                // SAFETY: 呼び出し元の約束をそのまま渡す。
+                unsafe { avx2(w, groups, r.x.add(row * r.stride), r.out.add(row).cast()) }
             }
         }
     }
 
+    /// 16ビットで頭打ちになる `vpmaddubsw` を、頭打ちにならない範囲で使う。
+    ///
+    /// 入力から128を引いて、大きさ(0から128)と符号に分け、符号は重みのほうにビット反転で付ける。大きさの上限が
+    /// 半分になるので、2つの積の和は16ビットに収まる。`-w` ではなく `!w = -w - 1` を掛けた分のずれは、入力だけで
+    /// 決まるので、最後にまとめて足す。重みが-128でないことは、読み込みのときに確かめている。
     #[target_feature(enable = "avx2")]
     unsafe fn avx2(w: *const i8, groups: usize, x: *const u8, out: *mut i32) {
+        /// 入力をまとめて分ける単位。1レジスタ分
+        const STEP: usize = 8;
         unsafe {
-            let (low, ones) = (_mm256_set1_epi8(127), _mm256_set1_epi16(1));
-            let mut acc = [_mm256_setzero_si256(); 4];
-            for g in 0..groups {
-                let x = _mm256_set1_epi32(x.add(g * 4).cast::<i32>().read_unaligned());
-                // vpmaddubswは16ビットで頭打ちになるので、入力を下の7ビットと、いちばん上の1ビットに分けて掛ける。
-                let (a, b) = (_mm256_and_si256(x, low), _mm256_andnot_si256(low, x));
-                for (c, acc) in acc.iter_mut().enumerate() {
-                    let w = _mm256_loadu_si256(w.add(g * 256 + c * 32).cast());
-                    let a = _mm256_madd_epi16(_mm256_maddubs_epi16(a, w), ones);
-                    let b = _mm256_madd_epi16(_mm256_maddubs_epi16(b, w), ones);
-                    *acc = _mm256_add_epi32(*acc, _mm256_add_epi32(a, b));
+            let ones = _mm256_set1_epi16(1);
+            let mut acc = [_mm256_setzero_si256(); 8];
+            let mut fix = _mm256_setzero_si256();
+            for start in (0..groups).step_by(STEP) {
+                let n = STEP.min(groups - start);
+                let mut part = [128u8; STEP * 4];
+                x.add(start * 4).copy_to_nonoverlapping(part.as_mut_ptr(), n * 4);
+                let v = _mm256_xor_si256(_mm256_loadu_si256(part.as_ptr().cast()), _mm256_set1_epi8(-128));
+                let (size, minus) = (_mm256_abs_epi8(v), _mm256_cmpgt_epi8(_mm256_setzero_si256(), v));
+                let less = _mm256_sad_epu8(_mm256_and_si256(size, minus), _mm256_setzero_si256());
+                fix = _mm256_add_epi64(fix, less);
+                let (mut sizes, mut signs) = ([0i32; STEP], [0i32; STEP]);
+                _mm256_storeu_si256(sizes.as_mut_ptr().cast(), size);
+                _mm256_storeu_si256(signs.as_mut_ptr().cast(), minus);
+                for g in 0..n {
+                    let (size, sign) = (_mm256_set1_epi32(sizes[g]), _mm256_set1_epi32(signs[g]));
+                    let w = w.add((start + g) * 256);
+                    for line in 0..4 {
+                        // まだ使わない重みの場所なので、領域の外を指してもよい。
+                        _mm_prefetch::<_MM_HINT_T0>(w.wrapping_add(2048 + line * 64));
+                    }
+                    for (c, acc) in acc.iter_mut().enumerate() {
+                        let w = _mm256_xor_si256(sign, _mm256_loadu_si256(w.add(c * 32).cast()));
+                        *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(_mm256_maddubs_epi16(size, w), ones));
+                    }
                 }
             }
+            let mut sums = [0i64; 4];
+            _mm256_storeu_si256(sums.as_mut_ptr().cast(), fix);
+            let fix = _mm256_set1_epi32(sums.iter().sum::<i64>() as i32);
             for (c, &acc) in acc.iter().enumerate() {
-                _mm256_storeu_si256(out.add(c * 8).cast(), acc);
+                _mm256_storeu_si256(out.add(c * 8).cast(), _mm256_add_epi32(acc, fix));
             }
         }
     }
@@ -346,6 +357,82 @@ mod amx {
                 stride = in(reg) r.stride, pitch = in(reg) 256usize, out = in(reg) r.out,
                 options(nostack),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Level;
+
+    fn check<C: Cpu>(name: &str) {
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 16
+        };
+        // 端の値だけの場合は、途中の計算がいちばん大きくなる。
+        for extreme in [true, false] {
+            for groups in [1, 2, 7, 16, 32, 33] {
+                for rows in 1..=C::ROWS {
+                    let stride = groups * 4 + 3;
+                    let x: Vec<u8> =
+                        (0..rows * stride)
+                            .map(|_| {
+                                if extreme {
+                                    [0, 255, 127, 128][random() as usize % 4]
+                                } else {
+                                    random() as u8
+                                }
+                            })
+                            .collect();
+                    let w: Vec<i8> = (0..groups * 256)
+                        .map(|_| {
+                            if extreme { [-127, 127][random() as usize % 2] } else { (random() % 255) as i8 }
+                        })
+                        .map(|w| w.max(-127))
+                        .collect();
+                    let mut out = [[0; NR]; ROWS];
+                    // SAFETY: 大きさは合っていて、呼び出し元が命令への対応を確かめた。
+                    unsafe {
+                        C::panel(
+                            w.as_ptr(),
+                            groups,
+                            Rows { x: x.as_ptr(), stride, rows, out: out.as_mut_ptr() },
+                        )
+                    };
+                    C::finish();
+                    for row in 0..rows {
+                        for o in 0..NR {
+                            let want: i32 = (0..groups * 4)
+                                .map(|i| {
+                                    (i32::from(x[row * stride + i]) - C::OFFSET)
+                                        * i32::from(w[i / 4 * 256 + o * 4 + i % 4])
+                                })
+                                .sum();
+                            assert_eq!(out[row][o], want, "{name} {groups}組 {rows}行 {row}行目 {o}列");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_kernel_is_exact() {
+        for level in Level::all() {
+            match level {
+                Level::Portable => check::<Portable>("Portable"),
+                #[cfg(target_arch = "x86_64")]
+                Level::Avx2 => check::<Avx2>("Avx2"),
+                #[cfg(target_arch = "x86_64")]
+                Level::Vnni => check::<Vnni>("Vnni"),
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                Level::Amx => check::<Amx>("Amx"),
+                #[cfg(target_arch = "aarch64")]
+                Level::Dot => check::<Dot>("Dot"),
+            }
         }
     }
 }
