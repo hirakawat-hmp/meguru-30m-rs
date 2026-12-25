@@ -1,54 +1,57 @@
-//! 小数の計算。どれも決まった幅のかたまりごとに書き、呼び出し元のCPU向けの命令に自動で変換させる。
-#![allow(clippy::excessive_precision)]
+//! 小数の計算。長さはどれも [`L`] の倍数(呼び出し元の [`crate::model`] が確かめている)。
+//!
+//! どの関数も、CPUが `V` の命令に対応しているときだけ呼べる。
+#![allow(clippy::excessive_precision, clippy::missing_safety_doc)]
+use crate::simd::{L, Simd};
 
-/// 1つのかたまりの幅。AVX-512の1レジスタ分
-pub const L: usize = 16;
-
+/// `x / sqrt(mean(x²) + 1e-6) * w` を求め、その最小と最大を返す。
 #[inline(always)]
-fn fma(a: f32, b: f32, c: f32) -> f32 {
-    if cfg!(any(target_feature = "fma", target_feature = "neon")) { a.mul_add(b, c) } else { a * b + c }
-}
-
-#[inline(always)]
-fn sum(v: [f32; L]) -> f32 {
-    let mut s = 0.0;
-    for i in 0..L / 4 {
-        s += v[i] + v[i + 4] + (v[i + 8] + v[i + 12]);
-    }
-    s
-}
-
-/// `x / sqrt(mean(x²) + 1e-6) * w`
-#[inline(always)]
-pub fn rms_norm(x: &[f32], w: &[f32], out: &mut [f32]) {
-    let mut acc = [0.0; L];
-    for c in x.as_chunks::<L>().0 {
-        for i in 0..L {
-            acc[i] = fma(c[i], c[i], acc[i]);
+pub unsafe fn rms_norm<V: Simd>(x: &[f32], w: &[f32], out: &mut [f32]) -> [f32; 2] {
+    assert!(x.len() == w.len() && x.len() == out.len() && x.len().is_multiple_of(L));
+    unsafe {
+        let mut acc = [V::splat(0.0); 4];
+        for (n, c) in x.as_chunks::<L>().0.iter().enumerate() {
+            let v = V::load(c.as_ptr());
+            acc[n % 4] = v.fma(v, acc[n % 4]);
         }
-    }
-    let r = 1.0 / (sum(acc) / x.len() as f32 + 1e-6).sqrt();
-    for ((o, &x), &w) in out.iter_mut().zip(x).zip(w) {
-        *o = x * r * w;
+        let sum = acc[0].add(acc[1]).add(acc[2].add(acc[3])).sum();
+        let r = V::splat(1.0 / (sum / x.len() as f32 + 1e-6).sqrt());
+        let mut range = Range::<V>::new();
+        for i in (0..x.len()).step_by(L) {
+            let v = V::load(x.as_ptr().add(i)).mul(r).mul(V::load(w.as_ptr().add(i)));
+            v.store(out.as_mut_ptr().add(i));
+            range.add(v);
+        }
+        range.get()
     }
 }
 
 /// 最小と最大。0を必ず含める(ONNXのDynamicQuantizeLinearの決まり)
-#[inline(always)]
-pub fn range(x: &[f32]) -> [f32; 2] {
-    let (mut lo, mut hi) = ([0.0f32; L], [0.0f32; L]);
-    let (chunks, rest) = x.as_chunks::<L>();
-    for c in chunks {
-        for i in 0..L {
-            lo[i] = if c[i] < lo[i] { c[i] } else { lo[i] };
-            hi[i] = if c[i] > hi[i] { c[i] } else { hi[i] };
-        }
+#[derive(Clone, Copy)]
+pub struct Range<V>(V, V);
+
+impl<V: Simd> Range<V> {
+    #[inline(always)]
+    pub unsafe fn new() -> Self {
+        unsafe { Range(V::splat(0.0), V::splat(0.0)) }
     }
-    [lo.iter().chain(rest).fold(0.0, |a, &b| a.min(b)), hi.iter().chain(rest).fold(0.0, |a, &b| a.max(b))]
+
+    #[inline(always)]
+    pub unsafe fn add(&mut self, v: V) {
+        unsafe { *self = Range(self.0.min(v), self.1.max(v)) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn get(self) -> [f32; 2] {
+        unsafe { [self.0.least(), self.1.most()] }
+    }
+}
+
+pub fn wider(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0].min(b[0]), a[1].max(b[1])]
 }
 
 /// 量子化の幅と、0にあたる値
-#[inline(always)]
 pub fn scale([lo, hi]: [f32; 2]) -> (f32, i32) {
     if hi == lo {
         return (1.0, 0);
@@ -58,74 +61,80 @@ pub fn scale([lo, hi]: [f32; 2]) -> (f32, i32) {
 }
 
 #[inline(always)]
-pub fn quantize(x: &[f32], (s, zero): (f32, i32), out: &mut [u8]) {
-    for (o, &x) in out.iter_mut().zip(x) {
-        let v = (x / s).round_ties_even() + zero as f32;
-        // SAFETY: 0から255に収めたあとなので、i32の範囲に入る。
-        *o = unsafe { v.clamp(0.0, 255.0).to_int_unchecked::<i32>() } as u8;
+pub unsafe fn quantize<V: Simd>(x: &[f32], (s, zero): (f32, i32), out: &mut [u8]) {
+    assert!(x.len() == out.len() && x.len().is_multiple_of(L));
+    unsafe {
+        let (s, zero, lo, hi) = (V::splat(s), V::splat(zero as f32), V::splat(0.0), V::splat(255.0));
+        for i in (0..x.len()).step_by(L) {
+            let v = V::load(x.as_ptr().add(i)).div(s).round().add(zero);
+            v.max(lo).min(hi).store_u8(out.as_mut_ptr().add(i));
+        }
     }
 }
 
 /// GELUのtanh近似
 #[inline(always)]
-pub fn gelu(x: &mut [f32]) {
-    for x in x {
-        let v = *x;
-        let t = (0.7978845834732056 * (v + 0.044714998453855515 * (v * (v * v)))).clamp(-9.0, 9.0);
-        let q = t * t;
-        let mut p = fma(q, -2.76076847742355e-16, 2.00018790482477e-13);
-        p = fma(p, q, -8.60467152213735e-11);
-        p = fma(p, q, 5.12229709037114e-08);
-        p = fma(p, q, 1.48572235717979e-05);
-        p = fma(p, q, 6.37261928875436e-04);
-        p = fma(p, q, 4.89352455891786e-03) * t;
-        let mut d = fma(q, 1.19825839466702e-06, 1.18534705686654e-04);
-        d = fma(d, q, 2.26843463243900e-03);
-        d = fma(d, q, 4.89352518554385e-03);
-        *x = 0.5 * (v * (1.0 + p / d));
+pub unsafe fn gelu<V: Simd>(v: V) -> V {
+    unsafe {
+        let k = |v| V::splat(v);
+        let t = v.mul(v.mul(v)).mul(k(0.044714998453855515)).add(v).mul(k(0.7978845834732056));
+        let t = t.max(k(-9.0)).min(k(9.0));
+        let q = t.mul(t);
+        let p = q.fma(k(-2.76076847742355e-16), k(2.00018790482477e-13));
+        let p = p.fma(q, k(-8.60467152213735e-11));
+        let p = p.fma(q, k(5.12229709037114e-08));
+        let p = p.fma(q, k(1.48572235717979e-05));
+        let p = p.fma(q, k(6.37261928875436e-04));
+        let p = p.fma(q, k(4.89352455891786e-03)).mul(t);
+        let d = q.fma(k(1.19825839466702e-06), k(1.18534705686654e-04));
+        let d = d.fma(q, k(2.26843463243900e-03));
+        let d = d.fma(q, k(4.89352518554385e-03));
+        v.mul(p.div(d).add(k(1.0))).mul(k(0.5))
     }
 }
 
 /// 0以下の値のexp
 #[inline(always)]
-fn exp(x: f32) -> f32 {
-    let x = if x < -87.0 { -87.0 } else { x };
-    let n = (x * std::f32::consts::LOG2_E).round_ties_even();
-    let r = fma(n, -0.693359375, x);
-    let r = fma(n, 2.12194440e-4, r);
-    let mut p = fma(r, 1.9875691500e-4, 1.3981999507e-3);
-    p = fma(p, r, 8.3334519073e-3);
-    p = fma(p, r, 4.1665795894e-2);
-    p = fma(p, r, 1.6666665459e-1);
-    p = fma(p, r, 5.0000001201e-1);
-    p = fma(p, r * r, r) + 1.0;
-    // SAFETY: nは-126から0の間。
-    p * f32::from_bits(((unsafe { n.to_int_unchecked::<i32>() } + 127) as u32) << 23)
+unsafe fn exp<V: Simd>(x: V) -> V {
+    unsafe {
+        let k = |v| V::splat(v);
+        let x = x.max(k(-87.0));
+        let n = x.mul(k(std::f32::consts::LOG2_E)).round();
+        let r = n.fma(k(-0.693359375), x);
+        let r = n.fma(k(2.12194440e-4), r);
+        let p = r.fma(k(1.9875691500e-4), k(1.3981999507e-3));
+        let p = p.fma(r, k(8.3334519073e-3));
+        let p = p.fma(r, k(4.1665795894e-2));
+        let p = p.fma(r, k(1.6666665459e-1));
+        let p = p.fma(r, k(5.0000001201e-1));
+        p.fma(r.mul(r), r).add(k(1.0)).mul(n.exp2())
+    }
 }
 
-/// 先頭のn個にsoftmaxをかけ、残りを0にする。xの長さはLの倍数
+/// 先頭のn個にsoftmaxをかけ、残りを0にする。
 #[inline(always)]
-pub fn softmax(x: &mut [f32], n: usize) {
+pub unsafe fn softmax<V: Simd>(x: &mut [f32], n: usize) {
+    assert!(x.len().is_multiple_of(L));
     x[n..].fill(f32::NEG_INFINITY);
-    let mut top = [f32::NEG_INFINITY; L];
-    for c in x.as_chunks::<L>().0 {
-        for i in 0..L {
-            top[i] = if c[i] > top[i] { c[i] } else { top[i] };
+    unsafe {
+        let p = x.as_mut_ptr();
+        let mut top = V::splat(f32::NEG_INFINITY);
+        for i in (0..x.len()).step_by(L) {
+            top = top.max(V::load(p.add(i)));
         }
-    }
-    let top = top.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-    let mut acc = [0.0; L];
-    for c in x.as_chunks_mut::<L>().0 {
-        for i in 0..L {
-            c[i] = exp(c[i] - top);
-            acc[i] += c[i];
+        let top = V::splat(top.most());
+        let mut acc = V::splat(0.0);
+        for i in (0..x.len()).step_by(L) {
+            let v = exp(V::load(p.add(i)).sub(top));
+            v.store(p.add(i));
+            acc = acc.add(v);
+        }
+        let r = V::splat(1.0 / acc.sum());
+        for i in (0..x.len()).step_by(L) {
+            V::load(p.add(i)).mul(r).store(p.add(i));
         }
     }
     x[n..].fill(0.0);
-    let r = 1.0 / sum(acc);
-    for x in x {
-        *x *= r;
-    }
 }
 
 /// 前半と後半を組にして回す
@@ -137,44 +146,51 @@ pub fn rope(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-/// 1つの問い合わせと、過去の全トークンのキーの内積を、√幅 で割ったもの。キーは16トークンずつ、次元、トークンの順
+/// 1つの問い合わせと、過去の全トークンのキーの内積を、√幅 で割ったもの。キーはトークン、次元の順
+///
+/// `out` の長さはLの倍数に切り上げておく。はみ出す分は、`keys` にある値から計算され、意味を持たない。
 #[inline(always)]
-pub fn scores(q: &[f32], keys: &[f32], out: &mut [f32]) {
-    let r = 1.0 / (q.len() as f32).sqrt();
-    let blocks = keys.chunks_exact(L * q.len());
-    for (out, keys) in out.as_chunks_mut::<L>().0.iter_mut().zip(blocks) {
-        let mut acc = [[0.0f32; L]; 2];
-        for (q, k) in q.as_chunks::<2>().0.iter().zip(keys.as_chunks::<L>().0.as_chunks::<2>().0) {
-            for half in 0..2 {
-                for i in 0..L {
-                    acc[half][i] = fma(q[half], k[half][i], acc[half][i]);
+pub unsafe fn scores<V: Simd>(q: &[f32], keys: &[f32], out: &mut [f32]) {
+    let w = q.len();
+    assert!(w.is_multiple_of(L) && out.len().is_multiple_of(L) && keys.len() >= out.len() * w);
+    unsafe {
+        let (q, r) = (q.as_ptr(), V::splat(1.0 / (w as f32).sqrt()));
+        for at in (0..out.len()).step_by(L) {
+            let mut acc = [V::splat(0.0); L];
+            for (t, acc) in acc.iter_mut().enumerate() {
+                let k = keys.as_ptr().add((at + t) * w);
+                *acc = V::load(q).mul(V::load(k));
+                for d in (L..w).step_by(L) {
+                    *acc = V::load(q.add(d)).fma(V::load(k.add(d)), *acc);
                 }
             }
-        }
-        for i in 0..L {
-            out[i] = (acc[0][i] + acc[1][i]) * r;
+            V::sums(acc).mul(r).store(out.as_mut_ptr().add(at));
         }
     }
 }
 
-/// 重みをつけた値の合計
+/// 重みをつけた値の合計を求め、その最小と最大を返す。
 #[inline(always)]
-pub fn mix(weights: &[f32], values: &[f32], out: &mut [f32]) {
+pub unsafe fn mix<V: Simd>(weights: &[f32], values: &[f32], out: &mut [f32]) -> [f32; 2] {
     let w = out.len();
-    if w == 64 {
-        let mut acc = [0.0f32; 64];
-        for (&p, v) in weights.iter().zip(values.as_chunks::<64>().0) {
-            for i in 0..64 {
-                acc[i] = fma(p, v[i], acc[i]);
+    assert!(w.is_multiple_of(L) && values.len() >= weights.len() * w);
+    unsafe {
+        let mut range = Range::<V>::new();
+        // 幅64のヘッドなら、足し先は4本のレジスタに収まる。
+        for start in (0..w).step_by(4 * L) {
+            let n = ((w - start) / L).min(4);
+            let mut acc = [V::splat(0.0); 4];
+            for (t, &p) in weights.iter().enumerate() {
+                let (p, v) = (V::splat(p), values.as_ptr().add(t * w + start));
+                for i in 0..n {
+                    acc[i] = p.fma(V::load(v.add(i * L)), acc[i]);
+                }
+            }
+            for (i, v) in acc[..n].iter().enumerate() {
+                v.store(out.as_mut_ptr().add(start + i * L));
+                range.add(*v);
             }
         }
-        out.copy_from_slice(&acc);
-        return;
-    }
-    out.fill(0.0);
-    for (&p, v) in weights.iter().zip(values.chunks_exact(w)) {
-        for (o, &v) in out.iter_mut().zip(v) {
-            *o = fma(p, v, *o);
-        }
+        range.get()
     }
 }

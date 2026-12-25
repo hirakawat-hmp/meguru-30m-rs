@@ -2,9 +2,11 @@
 pub mod engine;
 mod kernel;
 mod math;
+mod memory;
 pub mod model;
 pub mod onnx;
 mod pool;
+mod simd;
 
 pub use engine::{Level, Session};
 pub use model::Model;

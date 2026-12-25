@@ -1,5 +1,6 @@
 //! 公開されているONNXの重みを、値はそのまま、計算する順に並べ直して持つ。
 use crate::kernel::NR;
+use crate::memory::Buffer;
 use crate::onnx::{self, Graph, Tensor};
 use crate::{Error, Result};
 
@@ -8,15 +9,11 @@ pub struct Matrix {
     pub inputs: usize,
     pub outputs: usize,
     /// [`crate::kernel`] の並び。出力はNR、入力は4の倍数に切り上げ、余りは0
-    panels: Vec<Panel>,
+    panels: Buffer<[i8; 256]>,
     /// 出力ごとの重みの幅と、重みの合計。長さはNRの倍数
     pub scale: Vec<f32>,
     pub sums: Vec<i32>,
 }
-
-#[derive(Clone, Copy)]
-#[repr(align(64))]
-struct Panel(#[allow(dead_code)] [i8; 256]);
 
 pub struct Layer {
     pub norm: [Vec<f32>; 2],
@@ -69,11 +66,11 @@ impl Matrix {
             return Err(Error::new(format!("{name} は、0の位置がずれた重みです")));
         }
         let (groups, padded) = (inputs.div_ceil(4), outputs.next_multiple_of(NR));
-        let mut panels = vec![Panel([0; 256]); groups * (padded / NR)];
+        let mut panels = Buffer::<[i8; 256]>::new(groups * (padded / NR));
         let mut sums = vec![0; padded];
         for (i, row) in w.chunks_exact(outputs).enumerate() {
             for (o, &v) in row.iter().enumerate() {
-                panels[o / NR * groups + i / 4].0[o % NR * 4 + i % 4] = v as i8;
+                panels[o / NR * groups + i / 4][o % NR * 4 + i % 4] = v as i8;
                 sums[o] += v;
             }
         }
@@ -172,7 +169,7 @@ impl Model {
         });
         // エンジンは、64列のパネル1枚に、ヘッドがちょうど1つか複数入ることを前提にしている。
         if !good || !ok(&head, width, vocab) || norm.len() != width || loops.iter().any(|l| l.len() != width)
-            || width % NR != 0 || half == 0 || !NR.is_multiple_of(2 * half) || context % 16 != 0
+            || width % NR != 0 || half == 0 || !(2 * half).is_multiple_of(crate::simd::L) || !NR.is_multiple_of(2 * half) || context % 16 != 0
             || cos.len() != context * half || sin.len() != cos.len() || embedding.len() != vocab * width
         {
             return Err(Error::new("重みの形が、Meguru-30Mと違います"));

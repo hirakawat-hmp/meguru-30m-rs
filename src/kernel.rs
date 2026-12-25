@@ -3,12 +3,14 @@
 //! 重みは、出力64列ごとの「パネル」に分けて、計算する順に並べてある。パネルの中は、入力4個ぶんの重み
 //! (64列×4個 = 256バイト)が、入力の順に並ぶ。
 
+use crate::simd::{self, Simd};
+
 /// パネルの列数
 pub const NR: usize = 64;
-/// 1回に計算できる行数の上限
-pub const ROWS: usize = 6;
+/// 1回に計算する行数の上限。CPUごとの [`Cpu::ROWS`] は、これ以下
+pub const ROWS: usize = 16;
 
-/// `ROWS` 行までの入力と、出力の置き場
+/// 入力の数行と、出力の置き場
 #[derive(Clone, Copy)]
 pub struct Rows {
     pub x: *const u8,
@@ -19,17 +21,27 @@ pub struct Rows {
 }
 
 pub trait Cpu {
+    /// 小数の計算に使う型
+    type V: Simd;
+
     /// 入力から引いてから掛ける数。符号付きの入力しか掛けられないCPUのためのもの
     const OFFSET: i32 = 0;
+
+    /// 1回に計算できる行数
+    const ROWS: usize = 6;
 
     /// 各行と、1パネルの重みの積和
     ///
     /// # Safety
     /// CPUがこの型の命令に対応していて、`w` に `groups * 256` バイト、`r.x` の各行に `groups * 4` バイトあり、
-    /// `r.out` に `r.rows` 行ぶん書けること。`r.rows` は1から `ROWS`。
+    /// `r.out` に `r.rows` 行ぶん書けること。`r.rows` は1から `Self::ROWS`。
     unsafe fn panel(w: *const i8, groups: usize, r: Rows);
+
+    /// 1回ぶんの計算が終わったときに、各スレッドで呼ぶ。
+    fn finish() {}
 }
 
+#[cfg(target_arch = "x86_64")]
 macro_rules! by_rows {
     ($r:expr, $f:ident($($a:expr),*)) => {
         match $r.rows {
@@ -46,6 +58,8 @@ macro_rules! by_rows {
 pub struct Portable;
 
 impl Cpu for Portable {
+    type V = simd::Plain;
+
     unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
         for row in 0..r.rows {
             let mut acc = [0i32; NR];
@@ -66,6 +80,8 @@ impl Cpu for Portable {
 
 #[cfg(target_arch = "x86_64")]
 pub use x86::{Avx2, Vnni};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use amx::{Amx, allow_amx};
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
@@ -76,6 +92,8 @@ mod x86 {
     pub struct Vnni;
 
     impl Cpu for Vnni {
+        type V = simd::Wide;
+
         unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
             // SAFETY: 呼び出し元の約束をそのまま渡す。
             unsafe { by_rows!(r, vnni(w, groups, r)) }
@@ -138,6 +156,8 @@ mod x86 {
     pub struct Avx2;
 
     impl Cpu for Avx2 {
+        type V = simd::Ymm;
+
         unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
             for row in 0..r.rows {
                 for half in 0..2 {
@@ -186,6 +206,8 @@ mod arm {
     pub struct Dot;
 
     impl Cpu for Dot {
+        type V = simd::Neon;
+
         const OFFSET: i32 = 128;
 
         unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
@@ -212,6 +234,118 @@ mod arm {
             for (c, &acc) in acc.iter().enumerate() {
                 vst1q_s32(out.add(c * 4), acc);
             }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod amx {
+    use super::*;
+    use std::arch::asm;
+    use std::cell::Cell;
+
+    /// AMX。16行をまとめて掛ける。行が少ないときは、AVX-512 VNNIのほうが速い
+    pub struct Amx;
+
+    /// これより少ない行は、AVX-512 VNNIで計算する
+    const MIN: usize = 4;
+
+    /// AMXがあれば、使う許可をOSからもらう。もらえたらtrue
+    pub fn allow_amx() -> bool {
+        let leaf = std::arch::x86_64::__cpuid_count(7, 0);
+        if leaf.edx >> 24 & 3 != 3 {
+            return false;
+        }
+        let result: i64;
+        // SAFETY: arch_prctl(ARCH_REQ_XCOMP_PERM, XTILEDATA)。このプロセスにタイルの保存場所を認めるだけ。
+        unsafe {
+            asm!("syscall", inlateout("rax") 158i64 => result, in("rdi") 0x1023, in("rsi") 18,
+                 out("rcx") _, out("r11") _, options(nostack));
+        }
+        result == 0
+    }
+
+    #[repr(C, align(64))]
+    struct Config {
+        palette: u8,
+        start: u8,
+        reserved: [u8; 14],
+        bytes: [u16; 16],
+        rows: [u8; 16],
+    }
+
+    thread_local! {
+        /// いまのスレッドのタイルに設定した行数。0は未設定
+        static ROWS_SET: Cell<usize> = const { Cell::new(0) };
+    }
+
+    impl Cpu for Amx {
+        type V = simd::Wide;
+
+        const ROWS: usize = 16;
+
+        unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
+            if r.rows < MIN || !groups.is_multiple_of(16) {
+                let mut row = 0;
+                while row < r.rows {
+                    let rows = (r.rows - row).min(Vnni::ROWS);
+                    // SAFETY: 呼び出し元の約束の範囲を、数行ずつに分けただけ。
+                    unsafe {
+                        let part = Rows { x: r.x.add(row * r.stride), out: r.out.add(row), rows, ..r };
+                        Vnni::panel(w, groups, part);
+                    }
+                    row += rows;
+                }
+                return;
+            }
+            // SAFETY: 呼び出し元の約束をそのまま渡す。
+            unsafe { tiles(w, groups, r) }
+        }
+
+        fn finish() {
+            if ROWS_SET.replace(0) != 0 {
+                // SAFETY: タイルを空にするだけ。
+                unsafe { asm!("tilerelease", options(nostack, nomem)) };
+            }
+        }
+    }
+
+    unsafe fn tiles(w: *const i8, groups: usize, r: Rows) {
+        // 0から3番が16列ずつの合計、4番が入力、5番が重み。
+        if ROWS_SET.replace(r.rows) != r.rows {
+            let mut c = Config { palette: 1, start: 0, reserved: [0; 14], bytes: [0; 16], rows: [0; 16] };
+            c.bytes[..6].fill(64);
+            c.rows[..5].fill(r.rows as u8);
+            c.rows[5] = 16;
+            // SAFETY: 正しい形の設定を読ませるだけ。
+            unsafe { asm!("ldtilecfg [{}]", in(reg) &c, options(nostack, readonly)) };
+        }
+        // SAFETY: 読むのは重み `groups * 256` バイトと入力の各行、書くのは出力の `r.rows` 行だけ。
+        unsafe {
+            asm!(
+                "tilezero tmm0", "tilezero tmm1", "tilezero tmm2", "tilezero tmm3",
+                "2:",
+                "tileloadd tmm4, [{x} + {stride}]",
+                "tileloadd tmm5, [{w} + {pitch}]",
+                "tdpbusd tmm0, tmm4, tmm5",
+                "tileloadd tmm5, [{w} + {pitch} + 64]",
+                "tdpbusd tmm1, tmm4, tmm5",
+                "tileloadd tmm5, [{w} + {pitch} + 128]",
+                "tdpbusd tmm2, tmm4, tmm5",
+                "tileloadd tmm5, [{w} + {pitch} + 192]",
+                "tdpbusd tmm3, tmm4, tmm5",
+                "add {x}, 64",
+                "add {w}, 4096",
+                "dec {n}",
+                "jnz 2b",
+                "tilestored [{out} + {pitch}], tmm0",
+                "tilestored [{out} + {pitch} + 64], tmm1",
+                "tilestored [{out} + {pitch} + 128], tmm2",
+                "tilestored [{out} + {pitch} + 192], tmm3",
+                x = inout(reg) r.x => _, w = inout(reg) w => _, n = inout(reg) groups / 16 => _,
+                stride = in(reg) r.stride, pitch = in(reg) 256usize, out = in(reg) r.out,
+                options(nostack),
+            );
         }
     }
 }

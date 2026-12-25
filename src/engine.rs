@@ -5,9 +5,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::kernel::{Cpu, NR, Portable, ROWS, Rows};
-use crate::math::{self, L};
+use crate::math;
+use crate::memory::Buffer;
 use crate::model::{Layer, Matrix, Model};
 use crate::pool::{Barrier, Pool};
+use crate::simd::{L, Simd};
 use crate::{Error, Result};
 
 /// 会話1つぶんの状態
@@ -16,10 +18,9 @@ pub struct Session {
     pool: Pool,
     level: Level,
     len: usize,
-    /// 層ごとに、ヘッド、16トークンのかたまり、次元、トークンの順
-    keys: Vec<f32>,
     /// 層ごとに、ヘッド、トークン、次元の順
-    values: Vec<f32>,
+    keys: Buffer<f32>,
+    values: Buffer<f32>,
     x: Vec<f32>,
     attention: Vec<f32>,
     hidden: Vec<f32>,
@@ -39,6 +40,8 @@ struct Local {
     scores: Vec<f32>,
     /// 担当した列の、行ごとの最小と最大。待ち合わせのあとで、ほかのスレッドが読む
     ranges: Vec<[f32; 2]>,
+    /// 全員の `ranges` をまとめたもの
+    all: Vec<[f32; 2]>,
 }
 
 /// 量子化の範囲を、どの単位で決めるか
@@ -58,6 +61,8 @@ pub enum Level {
     Avx2,
     #[cfg(target_arch = "x86_64")]
     Vnni,
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    Amx,
     #[cfg(target_arch = "aarch64")]
     Dot,
 }
@@ -76,6 +81,10 @@ impl Level {
                 && is_x86_feature_detected!("avx512vl")
                 && is_x86_feature_detected!("avx512vnni")
             {
+                #[cfg(target_os = "linux")]
+                if crate::kernel::allow_amx() {
+                    all.push(Level::Amx);
+                }
                 all.push(Level::Vnni);
             }
             if avx2 {
@@ -147,8 +156,8 @@ impl Session {
             pool: Pool::new(threads),
             level,
             len: 0,
-            keys: vec![0.0; cache],
-            values: vec![0.0; cache],
+            keys: Buffer::new(cache),
+            values: Buffer::new(cache),
             x: vec![],
             attention: vec![],
             hidden: vec![],
@@ -234,6 +243,8 @@ impl Session {
                 Level::Avx2 => run_avx2(&pass, id),
                 #[cfg(target_arch = "x86_64")]
                 Level::Vnni => run_vnni(&pass, id),
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                Level::Amx => run_amx(&pass, id),
                 #[cfg(target_arch = "aarch64")]
                 Level::Dot => run_dot(&pass, id),
             }
@@ -248,6 +259,12 @@ impl Session {
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma")]
 unsafe fn run_vnni(p: &Pass, id: usize) {
     unsafe { run::<crate::kernel::Vnni>(p, id) }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,avx2,fma")]
+unsafe fn run_amx(p: &Pass, id: usize) {
+    unsafe { run::<crate::kernel::Amx>(p, id) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -297,14 +314,17 @@ unsafe fn run<C: Cpu>(p: &Pass, id: usize) {
             p.barrier.wait();
         }
 
-        normalize(me, x, &l.norm[0], p.unit);
+        unsafe { normalize::<C::V>(me, x, &l.norm[0], p.unit) };
         let r = mine(units);
         for u in r.clone() {
             for part in 0..3 {
                 let out = Shared::new(&mut me.qkv);
-                unsafe { product::<C>(&l.qkv, &me.bytes, &me.scales, part * units + u, |row| {
-                    out.get(((row * units + u) * 3 + part) * NR..((row * units + u) * 3 + part + 1) * NR)
-                }) };
+                // SAFETY: 自分の作業場所に書く。
+                unsafe {
+                    product::<C>(&l.qkv, &me.bytes, &me.scales, part * units + u, |row, y| {
+                        put(y, out.get(((row * units + u) * 3 + part) * NR..((row * units + u) * 3 + part + 1) * NR));
+                    })
+                };
             }
         }
         let size = m.context * w;
@@ -324,55 +344,52 @@ unsafe fn run<C: Cpu>(p: &Pass, id: usize) {
                 let (cos, sin) = (&m.cos[pos * w / 2..][..w / 2], &m.sin[pos * w / 2..][..w / 2]);
                 math::rope(&mut me.qkv[place(row, 0)], cos, sin);
                 math::rope(&mut me.qkv[place(row, 1)], cos, sin);
-                let block = &mut keys[pos / L * L * w..][..L * w];
-                for (k, &v) in block[pos % L..].iter_mut().step_by(L).zip(&me.qkv[place(row, 1)]) {
-                    *k = v;
-                }
+                keys[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 1)]);
                 values[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 2)]);
             }
             for row in 0..p.n {
                 let len = p.start + row + 1;
                 let scores = &mut me.scores[..len.next_multiple_of(L)];
-                math::scores(&me.qkv[place(row, 0)], keys, scores);
-                math::softmax(scores, len);
                 // SAFETY: ヘッドごとに別の列。
-                let out = unsafe { p.attention.get(row * d + head * w..row * d + (head + 1) * w) };
-                math::mix(&scores[..len], values, out);
-                let [lo, hi] = math::range(out);
-                let r = &mut me.ranges[row];
-                *r = [r[0].min(lo), r[1].max(hi)];
+                let range = unsafe {
+                    math::scores::<C::V>(&me.qkv[place(row, 0)], keys, scores);
+                    math::softmax::<C::V>(scores, len);
+                    let out = p.attention.get(row * d + head * w..row * d + (head + 1) * w);
+                    math::mix::<C::V>(&scores[..len], values, out)
+                };
+                me.ranges[row] = math::wider(me.ranges[row], range);
             }
         }
         p.barrier.wait();
 
         // SAFETY: 書く側は待ち合わせの前に終わっている。
-        unsafe { gather(p, me, p.attention.get(0..p.n * d), d) };
+        unsafe { gather::<C::V>(p, me, p.attention.get(0..p.n * d), d) };
         unsafe { add::<C>(p, me, &l.o, mine(units)) };
         p.barrier.wait();
 
-        normalize(me, x, &l.norm[1], p.unit);
+        unsafe { normalize::<C::V>(me, x, &l.norm[1], p.unit) };
         let hidden = l.up.scale.len();
         me.ranges.clear();
         me.ranges.resize(p.n, [0.0; 2]);
         for panel in mine(l.up.panels()) {
             // SAFETY: パネルごとに別の列。
             unsafe {
-                product::<C>(&l.up, &me.bytes, &me.scales, panel, |row| {
-                    p.hidden.get(row * hidden + panel * NR..row * hidden + (panel + 1) * NR)
-                });
-                for row in 0..p.n {
+                product::<C>(&l.up, &me.bytes, &me.scales, panel, |row, y| {
+                    let mut range = math::Range::new();
                     let out = p.hidden.get(row * hidden + panel * NR..row * hidden + (panel + 1) * NR);
-                    math::gelu(out);
-                    let [lo, hi] = math::range(out);
-                    let r = &mut me.ranges[row];
-                    *r = [r[0].min(lo), r[1].max(hi)];
-                }
+                    for (y, out) in y.iter().zip(out.as_chunks_mut::<L>().0) {
+                        let v = math::gelu(*y);
+                        v.store(out.as_mut_ptr());
+                        range.add(v);
+                    }
+                    me.ranges[row] = math::wider(me.ranges[row], range.get());
+                });
             }
         }
         p.barrier.wait();
 
         // SAFETY: 同上。
-        unsafe { gather(p, me, p.hidden.get(0..p.n * hidden), hidden) };
+        unsafe { gather::<C::V>(p, me, p.hidden.get(0..p.n * hidden), hidden) };
         unsafe { add::<C>(p, me, &l.down, mine(units)) };
         p.barrier.wait();
     }
@@ -380,36 +397,45 @@ unsafe fn run<C: Cpu>(p: &Pass, id: usize) {
     // SAFETY: 最後の待ち合わせのあとなので、xはもう誰も書かない。
     let x = unsafe { p.x.get(p.wanted.start * d..p.wanted.end * d) };
     // logitsは最後の行だけか、1行ごとの範囲で求めるので、いつも1行ごとでよい。
-    normalize(me, x, &m.norm, Unit::Each);
+    unsafe { normalize::<C::V>(me, x, &m.norm, Unit::Each) };
     let width = m.head.scale.len();
     for panel in mine(m.head.panels()) {
         // SAFETY: パネルごとに別の列。
         unsafe {
-            product::<C>(&m.head, &me.bytes, &me.scales, panel, |row| {
-                p.logits.get(row * width + panel * NR..row * width + (panel + 1) * NR)
+            product::<C>(&m.head, &me.bytes, &me.scales, panel, |row, y| {
+                put(y, p.logits.get(row * width + panel * NR..row * width + (panel + 1) * NR));
             });
         }
+    }
+    C::finish();
+}
+
+/// 1パネルぶんの積
+type Row<V> = [V; NR / L];
+
+#[inline(always)]
+unsafe fn put<V: Simd>(y: &Row<V>, out: &mut [f32]) {
+    for (y, out) in y.iter().zip(out.as_chunks_mut::<L>().0) {
+        unsafe { y.store(out.as_mut_ptr()) };
     }
 }
 
 /// 正規化してから量子化し、`bytes` と `scales` に置く。
 #[inline(always)]
-fn normalize(me: &mut Local, x: &[f32], w: &[f32], unit: Unit) {
+unsafe fn normalize<V: Simd>(me: &mut Local, x: &[f32], w: &[f32], unit: Unit) {
     let d = w.len();
     me.ranges.clear();
     for (x, out) in x.chunks_exact(d).zip(me.normed.chunks_exact_mut(d)) {
-        math::rms_norm(x, w, out);
-        me.ranges.push(math::range(out));
+        me.ranges.push(unsafe { math::rms_norm::<V>(x, w, out) });
     }
     scales(&mut me.scales, &me.ranges, unit);
-    quantize(&mut me.bytes, &me.scales, &me.normed[..x.len()], d);
+    unsafe { quantize::<V>(&mut me.bytes, &me.scales, &me.normed[..x.len()], d) };
 }
 
-#[inline(always)]
 fn scales(out: &mut Vec<(f32, i32)>, ranges: &[[f32; 2]], unit: Unit) {
     out.clear();
     if unit == Unit::Whole {
-        let whole = ranges.iter().fold([0.0f32; 2], |a, b| [a[0].min(b[0]), a[1].max(b[1])]);
+        let whole = ranges.iter().fold([0.0; 2], |a, &b| math::wider(a, b));
         out.resize(ranges.len(), math::scale(whole));
     } else {
         out.extend(ranges.iter().map(|&r| math::scale(r)));
@@ -417,10 +443,10 @@ fn scales(out: &mut Vec<(f32, i32)>, ranges: &[[f32; 2]], unit: Unit) {
 }
 
 #[inline(always)]
-fn quantize(bytes: &mut Vec<u8>, scales: &[(f32, i32)], x: &[f32], d: usize) {
+unsafe fn quantize<V: Simd>(bytes: &mut Vec<u8>, scales: &[(f32, i32)], x: &[f32], d: usize) {
     bytes.resize(x.len(), 0);
     for ((x, out), &s) in x.chunks_exact(d).zip(bytes.chunks_exact_mut(d)).zip(scales) {
-        math::quantize(x, s, out);
+        unsafe { math::quantize::<V>(x, s, out) };
     }
 }
 
@@ -429,18 +455,18 @@ fn quantize(bytes: &mut Vec<u8>, scales: &[(f32, i32)], x: &[f32], d: usize) {
 /// # Safety
 /// 全員が `ranges` を書き終えて、待ち合わせたあとであること。
 #[inline(always)]
-unsafe fn gather(p: &Pass, me: &mut Local, x: &[f32], d: usize) {
-    let all = p.local.0;
-    let ranges: &mut Vec<[f32; 2]> = &mut vec![[0.0; 2]; p.n];
+unsafe fn gather<V: Simd>(p: &Pass, me: &mut Local, x: &[f32], d: usize) {
+    me.all.clear();
+    me.all.resize(p.n, [0.0; 2]);
     for id in 0..p.threads {
         // SAFETY: この間は、どのスレッドもrangesを書き換えない。
-        let theirs = unsafe { &*std::ptr::addr_of!((*all.add(id)).ranges) };
-        for (r, t) in ranges.iter_mut().zip(theirs) {
-            *r = [r[0].min(t[0]), r[1].max(t[1])];
+        let theirs = unsafe { &*std::ptr::addr_of!((*p.local.0.add(id)).ranges) };
+        for (r, &t) in me.all.iter_mut().zip(theirs) {
+            *r = math::wider(*r, t);
         }
     }
-    scales(&mut me.scales, ranges, p.unit);
-    quantize(&mut me.bytes, &me.scales, x, d);
+    scales(&mut me.scales, &me.all, p.unit);
+    unsafe { quantize::<V>(&mut me.bytes, &me.scales, x, d) };
 }
 
 /// `x` の担当の列に、行列積を足す。
@@ -448,58 +474,49 @@ unsafe fn gather(p: &Pass, me: &mut Local, x: &[f32], d: usize) {
 unsafe fn add<C: Cpu>(p: &Pass, me: &Local, m: &Matrix, panels: Range<usize>) {
     let d = m.outputs;
     for panel in panels {
-        let mut out = [[0.0f32; NR]; ROWS];
-        let mut start = 0;
-        while start < p.n {
-            let rows = (p.n - start).min(ROWS);
-            // SAFETY: パネルごとに別の列。
-            unsafe {
-                block::<C>(m, &me.bytes, &me.scales, panel, start, rows, |row, v| out[row - start] = *v);
-                for row in 0..rows {
-                    let x = p.x.get((start + row) * d + panel * NR..(start + row) * d + (panel + 1) * NR);
-                    for (x, &o) in x.iter_mut().zip(&out[row]) {
-                        *x += o;
-                    }
+        // SAFETY: パネルごとに別の列。
+        unsafe {
+            product::<C>(m, &me.bytes, &me.scales, panel, |row, y| {
+                let x = p.x.get(row * d + panel * NR..row * d + (panel + 1) * NR);
+                for (y, x) in y.iter().zip(x.as_chunks_mut::<L>().0) {
+                    C::V::load(x.as_ptr()).add(*y).store(x.as_mut_ptr());
                 }
-            }
-            start += rows;
+            });
         }
     }
 }
 
-/// 全部の行と、1パネルの積を求める。
+/// 全部の行と、1パネルの積を求め、行ごとに `out` に渡す。
 #[inline(always)]
-unsafe fn product<'a, C: Cpu>(
-    m: &Matrix, bytes: &[u8], scales: &[(f32, i32)], panel: usize, out: impl Fn(usize) -> &'a mut [f32],
-) {
-    let mut start = 0;
-    while start < scales.len() {
-        let rows = (scales.len() - start).min(ROWS);
-        unsafe { block::<C>(m, bytes, scales, panel, start, rows, |row, v| out(row).copy_from_slice(v)) };
-        start += rows;
-    }
-}
-
-#[inline(always)]
-unsafe fn block<C: Cpu>(
-    m: &Matrix, bytes: &[u8], scales: &[(f32, i32)], panel: usize, start: usize, rows: usize,
-    mut out: impl FnMut(usize, &[f32; NR]),
+unsafe fn product<C: Cpu>(
+    m: &Matrix, bytes: &[u8], scales: &[(f32, i32)], panel: usize, mut out: impl FnMut(usize, &Row<C::V>),
 ) {
     let stride = bytes.len() / scales.len();
-    assert!(stride >= m.groups() * 4 && start + rows <= scales.len() && rows <= ROWS);
-    let mut acc = [std::mem::MaybeUninit::<[i32; NR]>::uninit(); ROWS];
-    let x = Rows { x: bytes[start * stride..].as_ptr(), stride, rows, out: acc.as_mut_ptr().cast() };
-    // SAFETY: 大きさは確かめた。命令への対応は呼び出し元が保証する。
-    unsafe { C::panel(m.panel(panel), m.groups(), x) };
+    assert!(stride >= m.groups() * 4 && C::ROWS <= ROWS);
     let (sums, widths) = (&m.sums[panel * NR..][..NR], &m.scale[panel * NR..][..NR]);
-    for row in 0..rows {
-        // SAFETY: panelがrows行ぶん書いた。
-        let acc = unsafe { acc[row].assume_init_ref() };
-        let (scale, zero) = scales[start + row];
-        let mut y = [0.0; NR];
-        for i in 0..NR {
-            y[i] = (acc[i] - (zero - C::OFFSET) * sums[i]) as f32 * (scale * widths[i]);
+    let mut acc = [std::mem::MaybeUninit::<[i32; NR]>::uninit(); ROWS];
+    for (block, scales) in scales.chunks(C::ROWS).enumerate() {
+        let start = block * C::ROWS;
+        let rows = scales.len();
+        let x = Rows { x: bytes[start * stride..].as_ptr(), stride, rows, out: acc.as_mut_ptr().cast() };
+        // SAFETY: 大きさは確かめた。命令への対応は呼び出し元が保証する。
+        unsafe { C::panel(m.panel(panel), m.groups(), x) };
+        for (row, (acc, &(scale, zero))) in acc.iter_mut().zip(scales).enumerate() {
+            // SAFETY: panelがrows行ぶん書いた。
+            let acc = unsafe { acc.assume_init_mut() };
+            let zero = zero - C::OFFSET;
+            for (a, &s) in acc.iter_mut().zip(sums) {
+                *a -= zero * s;
+            }
+            // SAFETY: どれもNR個ある。
+            unsafe {
+                let mut y = [C::V::splat(0.0); NR / L];
+                for (i, y) in y.iter_mut().enumerate() {
+                    let width = C::V::load(widths.as_ptr().add(i * L)).mul(C::V::splat(scale));
+                    *y = C::V::load_i32(acc.as_ptr().add(i * L)).mul(width);
+                }
+                out(start + row, &y);
+            }
         }
-        out(start + row, &y);
     }
 }
