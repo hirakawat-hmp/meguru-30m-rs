@@ -68,5 +68,6 @@ jobs:
             for level in $(python -c "import platform; print(*{'arm64': ['dot'], 'aarch64': ['mmla', 'dot']}.get(platform.machine(), ['avx2']))"); do
               LEVEL=$level target/release/examples/bench 1
             done
+            target/release/examples/bench 1
             target/release/examples/bench 3
           done
