@@ -65,5 +65,8 @@ jobs:
           cargo build --release --locked --example bench
           for round in 1 2 3; do
             python bench/ort_bench.py --threads 1
-            target/release/examples/bench 1
+            for level in $(python -c "import platform; print(*{'arm64': ['dot'], 'aarch64': ['mmla', 'dot']}.get(platform.machine(), ['avx2']))"); do
+              LEVEL=$level target/release/examples/bench 1
+            done
+            target/release/examples/bench 3
           done

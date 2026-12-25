@@ -65,6 +65,8 @@ pub enum Level {
     Amx,
     #[cfg(target_arch = "aarch64")]
     Dot,
+    #[cfg(target_arch = "aarch64")]
+    Mmla,
 }
 
 impl Level {
@@ -93,6 +95,9 @@ impl Level {
         }
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("dotprod") {
+            if std::arch::is_aarch64_feature_detected!("i8mm") {
+                all.push(Level::Mmla);
+            }
             all.push(Level::Dot);
         }
         all.push(Level::Portable);
@@ -251,6 +256,8 @@ impl Session {
                 Level::Amx => run_amx(&pass, id),
                 #[cfg(target_arch = "aarch64")]
                 Level::Dot => run_dot(&pass, id),
+                #[cfg(target_arch = "aarch64")]
+                Level::Mmla => run_mmla(&pass, id),
             }
         });
         self.len += n;
@@ -281,6 +288,12 @@ unsafe fn run_avx2(p: &Pass, id: usize) {
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn run_dot(p: &Pass, id: usize) {
     unsafe { run::<crate::kernel::Dot>(p, id) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod,i8mm")]
+unsafe fn run_mmla(p: &Pass, id: usize) {
+    unsafe { run::<crate::kernel::Mmla>(p, id) }
 }
 
 /// # Safety

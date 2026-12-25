@@ -206,12 +206,16 @@ mod x86 {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub use arm::Dot;
+pub use arm::{Dot, Mmla};
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
     use super::*;
     use std::arch::aarch64::*;
+    use std::arch::asm;
+
+    /// 一度に進む入力の組の数。この間の重みは16 KBで、L1に収まる。列を分けて何度か読み直すため
+    const BLOCK: usize = 64;
 
     /// NEONのsdot(ARMv8.2以降)
     pub struct Dot;
@@ -220,30 +224,166 @@ mod arm {
         type V = simd::Neon;
 
         const OFFSET: i32 = 128;
+        const ROWS: usize = 4;
 
         unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
-            for row in 0..r.rows {
-                // SAFETY: 呼び出し元の約束をそのまま渡す。
-                unsafe { dot(w, groups, r.x.add(row * r.stride), r.out.add(row).cast()) }
+            // SAFETY: 呼び出し元の約束をそのまま渡す。
+            unsafe {
+                match r.rows {
+                    1 => one(w, groups, r.x, r.out.cast()),
+                    2 => dots::<2>(w, groups, r),
+                    3 => dots::<3>(w, groups, r),
+                    _ => dots::<4>(w, groups, r),
+                }
             }
         }
     }
 
+    /// i8mmのsmmla(ARMv8.6以降)。2行×2列をまとめて掛ける
+    pub struct Mmla;
+
+    impl Cpu for Mmla {
+        type V = simd::Neon;
+
+        const OFFSET: i32 = 128;
+        const ROWS: usize = 8;
+
+        unsafe fn panel(w: *const i8, groups: usize, r: Rows) {
+            // SAFETY: 呼び出し元の約束をそのまま渡す。
+            unsafe {
+                match r.rows {
+                    1 => one(w, groups, r.x, r.out.cast()),
+                    2 => pairs::<1>(w, groups, r),
+                    3 | 4 => pairs::<2>(w, groups, r),
+                    5 | 6 => pairs::<3>(w, groups, r),
+                    _ => pairs::<4>(w, groups, r),
+                }
+            }
+        }
+    }
+
+    // vdotq_s32とvmmlaq_s32は、安定版のRustではまだ使えない。
+    macro_rules! int8 {
+        ($name:literal, $acc:expr, $w:expr, $x:expr) => {
+            asm!(concat!($name, " {0:v}.4s, {1:v}.16b, {2:v}.16b"), inout(vreg) $acc, in(vreg) $w, in(vreg) $x,
+                options(pure, nomem, nostack, preserves_flags))
+        };
+    }
+
+    /// 1行だけのとき。重みを並んだ順に1回だけ読む。
     #[target_feature(enable = "neon,dotprod")]
-    unsafe fn dot(w: *const i8, groups: usize, x: *const u8, out: *mut i32) {
+    unsafe fn one(w: *const i8, groups: usize, x: *const u8, out: *mut i32) {
         unsafe {
             let mut acc = [vdupq_n_s32(0); 16];
             for g in 0..groups {
                 let x = vdupq_n_u32(x.add(g * 4).cast::<u32>().read_unaligned() ^ 0x8080_8080);
                 for (c, acc) in acc.iter_mut().enumerate() {
-                    let w = vld1q_s8(w.add(g * 256 + c * 16));
-                    // vdotq_s32は、安定版のRustではまだ使えない。
-                    std::arch::asm!("sdot {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) *acc, in(vreg) w, in(vreg) x,
-                        options(pure, nomem, nostack, preserves_flags));
+                    int8!("sdot", *acc, vld1q_s8(w.add(g * 256 + c * 16)), x);
                 }
             }
             for (c, &acc) in acc.iter().enumerate() {
                 vst1q_s32(out.add(c * 4), acc);
+            }
+        }
+    }
+
+    /// 16列ずつ、数行をまとめて掛ける。足し先がレジスタに収まり、重みを読む回数が行数分の1になる。
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn dots<const R: usize>(w: *const i8, groups: usize, r: Rows) {
+        unsafe {
+            let out: *mut i32 = r.out.cast();
+            out.write_bytes(0, R * NR);
+            for start in (0..groups).step_by(BLOCK) {
+                let n = BLOCK.min(groups - start);
+                let mut x = [[0u32; R]; BLOCK];
+                for (g, x) in x[..n].iter_mut().enumerate() {
+                    for (row, x) in x.iter_mut().enumerate() {
+                        *x = r.x.add(row * r.stride + (start + g) * 4).cast::<u32>().read_unaligned()
+                            ^ 0x8080_8080;
+                    }
+                }
+                for strip in 0..4 {
+                    let w = w.add(start * 256 + strip * 64);
+                    let out = out.add(strip * 16);
+                    let mut acc = [[vdupq_n_s32(0); 4]; R];
+                    for (g, x) in x[..n].iter().enumerate() {
+                        let mut line = [vdupq_n_s8(0); 4];
+                        for (c, line) in line.iter_mut().enumerate() {
+                            *line = vld1q_s8(w.add(g * 256 + c * 16));
+                        }
+                        for (acc, x) in acc.iter_mut().zip(x) {
+                            let x = vld1q_dup_u32(x);
+                            for (acc, &w) in acc.iter_mut().zip(&line) {
+                                int8!("sdot", *acc, w, x);
+                            }
+                        }
+                    }
+                    for (row, acc) in acc.iter().enumerate() {
+                        for (c, &acc) in acc.iter().enumerate() {
+                            let out = out.add(row * NR + c * 4);
+                            vst1q_s32(out, vaddq_s32(vld1q_s32(out), acc));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 8列ずつ、2行を1組にして `P` 組をまとめて掛ける。行が奇数なら、最後の行を2回使う。
+    #[target_feature(enable = "neon,i8mm")]
+    unsafe fn pairs<const P: usize>(w: *const i8, groups: usize, r: Rows) {
+        unsafe {
+            let out: *mut i32 = r.out.cast();
+            out.write_bytes(0, r.rows * NR);
+            for start in (0..groups).step_by(BLOCK) {
+                let n = BLOCK.min(groups - start);
+                // 入力8個ずつを、2行ぶん並べる。
+                let mut x = [[[0u32; 4]; P]; BLOCK / 2];
+                for g in 0..n {
+                    for row in 0..P * 2 {
+                        let from = r.x.add(row.min(r.rows - 1) * r.stride + (start + g) * 4);
+                        x[g / 2][row / 2][row % 2 * 2 + g % 2] =
+                            from.cast::<u32>().read_unaligned() ^ 0x8080_8080;
+                    }
+                }
+                for strip in 0..8 {
+                    let w = w.add(start * 256 + strip * 32);
+                    let out = out.add(strip * 8);
+                    let mut acc = [[vdupq_n_s32(0); 4]; P];
+                    for (g, x) in x[..n.div_ceil(2)].iter().enumerate() {
+                        // 重みは入力4個ずつなので、2組を合わせて8個ずつにする。
+                        let w = w.add(g * 512);
+                        let mut line = [vdupq_n_s8(0); 4];
+                        for c in 0..2 {
+                            let a = vreinterpretq_s32_s8(vld1q_s8(w.add(c * 16)));
+                            let b = if g * 2 + 1 < n {
+                                vreinterpretq_s32_s8(vld1q_s8(w.add(256 + c * 16)))
+                            } else {
+                                vdupq_n_s32(0)
+                            };
+                            line[c * 2] = vreinterpretq_s8_s32(vzip1q_s32(a, b));
+                            line[c * 2 + 1] = vreinterpretq_s8_s32(vzip2q_s32(a, b));
+                        }
+                        for (acc, x) in acc.iter_mut().zip(x) {
+                            let x = vld1q_u32(x.as_ptr());
+                            for (acc, &w) in acc.iter_mut().zip(&line) {
+                                int8!("smmla", *acc, x, w);
+                            }
+                        }
+                    }
+                    for (pair, acc) in acc.iter().enumerate() {
+                        for c in 0..2 {
+                            let (a, b) =
+                                (vreinterpretq_s64_s32(acc[c * 2]), vreinterpretq_s64_s32(acc[c * 2 + 1]));
+                            for (half, v) in [vzip1q_s64(a, b), vzip2q_s64(a, b)].into_iter().enumerate() {
+                                if pair * 2 + half < r.rows {
+                                    let out = out.add((pair * 2 + half) * NR + c * 4);
+                                    vst1q_s32(out, vaddq_s32(vld1q_s32(out), vreinterpretq_s32_s64(v)));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -432,6 +572,8 @@ mod tests {
                 Level::Amx => check::<Amx>("Amx"),
                 #[cfg(target_arch = "aarch64")]
                 Level::Dot => check::<Dot>("Dot"),
+                #[cfg(target_arch = "aarch64")]
+                Level::Mmla => check::<Mmla>("Mmla"),
             }
         }
     }

@@ -14,7 +14,8 @@ fn main() {
     let level = std::env::var("LEVEL").ok().map(|name| {
         Level::all().into_iter().find(|l| format!("{l:?}").eq_ignore_ascii_case(&name)).expect("LEVEL")
     });
-    let mut s = Session::with_level(model, threads, level.unwrap_or(Level::all()[0]));
+    let used = level.unwrap_or(Level::all()[0]);
+    let mut s = Session::with_level(model, threads, used);
     let ids: Vec<u32> = (0..prompt as u32).map(|i| i * 37 % 19000 + 300).collect();
     let best = |x: &[f32]| (0..x.len()).max_by(|&a, &b| x[a].total_cmp(&x[b])).unwrap() as u32;
     let (mut prefill, mut decode) = (vec![], vec![]);
@@ -36,7 +37,7 @@ fn main() {
     };
     let ((a, b), (c, d)) = (stats(&mut prefill), stats(&mut decode));
     println!(
-        "{{\"engine\": \"meguru-30m-rs\", \"threads\": {threads}, \"prefill_ms\": [{a:.3}, {b:.3}], \
+        "{{\"engine\": \"meguru-30m-rs {used:?}\", \"threads\": {threads}, \"prefill_ms\": [{a:.3}, {b:.3}], \
          \"decode_ms_per_token\": [{c:.3}, {d:.3}], \"tokens_per_s\": {:.1}, \"best_s\": {:.6}}}",
         1e3 / d,
         c / 1e3
