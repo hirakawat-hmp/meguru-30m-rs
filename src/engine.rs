@@ -38,6 +38,8 @@ struct Local {
     bytes: Vec<u8>,
     scales: Vec<(f32, i32)>,
     scores: Vec<f32>,
+    /// 転置した問い合わせ
+    turned: Vec<f32>,
     /// 担当した列の、行ごとの最小と最大。待ち合わせのあとで、ほかのスレッドが読む
     ranges: Vec<[f32; 2]>,
     /// 全員の `ranges` をまとめたもの
@@ -195,7 +197,8 @@ impl Session {
         Ok(&self.logits[..self.model.vocab])
     }
 
-    /// トークンを続きに加え、すべての位置のlogitsを返す。1つずつ [`Self::feed`] に渡したときと同じ値になる。
+    /// トークンを続きに加え、すべての位置のlogitsを返す。1つずつ [`Self::feed`] に渡したときと、
+    /// 丸め誤差を除いて同じ値になる。
     pub fn feed_each(&mut self, ids: &[u32]) -> Result<impl Iterator<Item = &[f32]>> {
         self.pass(ids, Unit::Each, 0..ids.len())?;
         let vocab = self.model.vocab;
@@ -360,7 +363,8 @@ unsafe fn layer<C: Cpu>(p: &Pass, me: &mut Local, id: usize, l: &Layer, slot: us
     let (w, units) = (m.head_width, d / NR);
     let mine = share(units, id, p.threads);
     me.normed.resize(n * d, 0.0);
-    me.scores.resize(m.context, 0.0);
+    me.scores.resize(m.context * if n >= math::ENOUGH { L } else { 1 }, 0.0);
+    me.turned.resize(w * L, 0.0);
     me.qkv.resize(n * d * 3, 0.0);
 
     // SAFETY(以下すべて): 書く列はスレッドごとに別で、読むのは待ち合わせのあと。
@@ -394,16 +398,38 @@ unsafe fn layer<C: Cpu>(p: &Pass, me: &mut Local, id: usize, l: &Layer, slot: us
             keys[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 1)]);
             values[pos * w..][..w].copy_from_slice(&me.qkv[place(row, 2)]);
         }
-        for row in 0..n {
-            let len = p.start + row + 1;
+        // SAFETY: 行ごとに別の場所で、このヘッドの列には、ほかのスレッドが触らない。
+        let out = |row: usize| unsafe { p.attention.get(row * d + head * w..row * d + (head + 1) * w) };
+        let mut row = 0;
+        while row < n {
+            let rows = (n - row).min(math::GROUP);
+            let start = p.start + row;
+            if rows >= math::ENOUGH {
+                for i in 0..rows {
+                    for (j, &q) in me.qkv[place(row + i, 0)].iter().enumerate() {
+                        me.turned[j * L + i] = q;
+                    }
+                }
+                let ranges = &mut me.ranges[row..row + rows];
+                // SAFETY: 命令への対応は呼び出し元が保証する。
+                unsafe {
+                    math::attend::<C::V>(&me.turned, keys, values, start, w, &mut me.scores, ranges, |i| {
+                        out(row + i).as_mut_ptr()
+                    });
+                }
+                row += rows;
+                continue;
+            }
+            let len = start + 1;
             let scores = &mut me.scores[..len.next_multiple_of(L)];
+            // SAFETY: 同上。
             let range = unsafe {
                 math::scores::<C::V>(&me.qkv[place(row, 0)], keys, scores);
                 math::softmax::<C::V>(scores, len);
-                let out = p.attention.get(row * d + head * w..row * d + (head + 1) * w);
-                math::mix::<C::V>(&scores[..len], values, out)
+                math::mix::<C::V>(&scores[..len], values, out(row))
             };
             me.ranges[row] = math::wider(me.ranges[row], range);
+            row += 1;
         }
     }
     p.barrier.wait();

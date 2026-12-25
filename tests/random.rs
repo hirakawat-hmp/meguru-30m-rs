@@ -25,7 +25,7 @@ fn matches_onnx_runtime() {
             let e = worst(s.feed(ids).unwrap(), want);
             assert!(e < 1e-5, "{level:?} {n}回目: {e}");
         }
-        // まとめて渡しても、1つずつ渡したときとまったく同じになる。
+        // まとめて渡すと足す順番が変わるが、違いは丸め誤差に収まる。
         let ids: Vec<u32> = calls[1..].iter().flatten().copied().collect();
         let mut one = vec![];
         s.truncate(13);
@@ -34,13 +34,16 @@ fn matches_onnx_runtime() {
         }
         s.truncate(13);
         let each: Vec<_> = s.feed_each(&ids).unwrap().map(<[f32]>::to_vec).collect();
-        assert_eq!(one, each, "{level:?}");
-        // スレッドの数を変えても変わらない。
+        for (n, (one, each)) in one.iter().zip(&each).enumerate() {
+            let e = worst(each, one);
+            assert!(e < 1e-5, "{level:?} {n}番目: {e}");
+        }
+        // スレッドの数を変えても、まったく同じになる。
         for threads in [2, 3, 8] {
             let mut s = Session::with_level(model.clone(), threads, level);
             s.feed(&calls[0]).unwrap();
-            let each: Vec<_> = s.feed_each(&ids).unwrap().map(<[f32]>::to_vec).collect();
-            assert_eq!(one, each, "{level:?} {threads}スレッド");
+            let other: Vec<_> = s.feed_each(&ids).unwrap().map(<[f32]>::to_vec).collect();
+            assert!(each == other, "{level:?} {threads}スレッド");
         }
     }
 }

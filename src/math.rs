@@ -98,7 +98,7 @@ pub unsafe fn gelu<V: Simd>(v: V) -> V {
     }
 }
 
-/// 0以下の値のexp
+/// 0以下の値のexp。とても小さい値は、0の代わりに1e-38ほどになる
 #[inline(always)]
 unsafe fn exp<V: Simd>(x: V) -> V {
     unsafe {
@@ -196,5 +196,247 @@ pub unsafe fn mix<V: Simd>(weights: &[f32], values: &[f32], out: &mut [f32]) -> 
             }
         }
         range.get()
+    }
+}
+
+/// 1回にまとめる問い合わせの数。[`L`] と同じで、レジスタの1要素が1つの問い合わせになる
+pub const GROUP: usize = L;
+
+/// これだけの数がそろえば、1つずつより [`attend`] のほうが速い
+pub const ENOUGH: usize = 3;
+
+/// 問い合わせ `q`(最大 [`GROUP`] 個)の注意をまとめて求める。`i` 番目は、先頭の `start + i + 1` トークンだけを見る。
+///
+/// 要素ごとに別の問い合わせを置くので、横方向の足し算が要らない。`out(i)` は、`i` 番目の結果を書く場所
+/// (幅 `w`)。結果の最小と最大で `ranges` を広げる。
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn attend<V: Simd>(
+    q: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    start: usize,
+    w: usize,
+    scores: &mut [f32],
+    ranges: &mut [[f32; 2]],
+    out: impl Fn(usize) -> *mut f32,
+) {
+    /// 続けて使うトークンの数。値と重みがL1に収まる
+    const BLOCK: usize = 64;
+    let rows = ranges.len();
+    let len = start + rows;
+    assert!(w.is_multiple_of(L) && q.len() == w * L && (1..=GROUP).contains(&rows));
+    assert!(keys.len() >= len * w && values.len() >= len * w && scores.len() >= len * L);
+    let scores = scores.as_mut_ptr();
+    unsafe {
+        let mut top = V::splat(f32::NEG_INFINITY);
+        let mut t = 0;
+        while t < len {
+            let (k, s) = (keys.as_ptr().add(t * w), scores.add(t * L));
+            t += match len - t {
+                12.. if V::REGISTERS == 1 => dots::<V, 12>(q, k, w, t, start, s, &mut top),
+                6.. => dots::<V, 6>(q, k, w, t, start, s, &mut top),
+                4.. => dots::<V, 4>(q, k, w, t, start, s, &mut top),
+                2.. => dots::<V, 2>(q, k, w, t, start, s, &mut top),
+                _ => dots::<V, 1>(q, k, w, t, start, s, &mut top),
+            };
+        }
+        let r = V::splat(1.0 / (w as f32).sqrt());
+        let mut sum = V::splat(0.0);
+        for t in 0..len {
+            let p = exp(V::load(scores.add(t * L)).sub(top).mul(r));
+            p.store(scores.add(t * L));
+            sum = sum.add(p);
+        }
+        let r = V::splat(1.0).div(sum).array();
+        for from in (0..len).step_by(BLOCK) {
+            let mut row = 0;
+            while row < rows {
+                let step = match rows - row {
+                    8.. if V::REGISTERS == 1 => 8,
+                    4.. => 4,
+                    2.. => 2,
+                    _ => 1,
+                };
+                // 組の中でいちばん長い行に合わせる。ほかの行がまだ見てはいけないトークンの重みは、ほぼ0になっている。
+                let end = start + row + step;
+                if from < end {
+                    let to = end.min(from + BLOCK);
+                    let (p, v) = (scores.add(from * L + row), values.as_ptr().add(from * w));
+                    let part = Part { len: to - from, first: from == 0, last: to == end, row };
+                    match step {
+                        8 => blend::<V, 8>(p, v, w, part, &r, ranges, &out),
+                        4 => blend::<V, 4>(p, v, w, part, &r, ranges, &out),
+                        2 => blend::<V, 2>(p, v, w, part, &r, ranges, &out),
+                        _ => blend::<V, 1>(p, v, w, part, &r, ranges, &out),
+                    }
+                }
+                row += step;
+            }
+        }
+    }
+}
+
+/// `T` トークンのキーと、全部の問い合わせの内積。見てはいけないものは-∞にする。`at` は最初のトークンの番号
+#[inline(always)]
+unsafe fn dots<V: Simd, const T: usize>(
+    q: &[f32],
+    keys: *const f32,
+    w: usize,
+    at: usize,
+    start: usize,
+    out: *mut f32,
+    top: &mut V,
+) -> usize {
+    /// `HIDE[L - n..]` の先頭のn個が-∞
+    static HIDE: [f32; L * 2] = {
+        let mut hide = [f32::INFINITY; L * 2];
+        let mut i = 0;
+        while i < L {
+            hide[i] = f32::NEG_INFINITY;
+            i += 1;
+        }
+        hide
+    };
+    unsafe {
+        let mut acc = [V::splat(0.0); T];
+        for d in 0..w {
+            let q = V::load(q.as_ptr().add(d * L));
+            for (t, acc) in acc.iter_mut().enumerate() {
+                *acc = V::splat(*keys.add(t * w + d)).fma(q, *acc);
+            }
+        }
+        for (t, &acc) in acc.iter().enumerate() {
+            let hidden = (at + t).saturating_sub(start);
+            let v = acc.min(V::load(HIDE[L - hidden..].as_ptr()));
+            v.store(out.add(t * L));
+            *top = top.max(v);
+        }
+    }
+    T
+}
+
+/// [`blend`] が担当する範囲
+struct Part {
+    len: usize,
+    first: bool,
+    last: bool,
+    row: usize,
+}
+
+/// `R` 行ぶんの、重みをつけた値の合計。最後のトークンまで足したら `r` を掛ける。
+#[inline(always)]
+unsafe fn blend<V: Simd, const R: usize>(
+    p: *const f32,
+    values: *const f32,
+    w: usize,
+    part: Part,
+    r: &[f32; L],
+    ranges: &mut [[f32; 2]],
+    out: &impl Fn(usize) -> *mut f32,
+) {
+    unsafe {
+        let mut range = [Range::<V>::new(); R];
+        for c in (0..w).step_by(L) {
+            let mut acc = [V::splat(0.0); R];
+            if !part.first {
+                for (i, acc) in acc.iter_mut().enumerate() {
+                    *acc = V::load(out(part.row + i).add(c));
+                }
+            }
+            for t in 0..part.len {
+                let v = V::load(values.add(t * w + c));
+                for (i, acc) in acc.iter_mut().enumerate() {
+                    *acc = V::splat(*p.add(t * L + i)).fma(v, *acc);
+                }
+            }
+            for (i, &acc) in acc.iter().enumerate() {
+                let v = if part.last { acc.mul(V::splat(r[part.row + i])) } else { acc };
+                v.store(out(part.row + i).add(c));
+                range[i].add(v);
+            }
+        }
+        if part.last {
+            for (i, range) in range.iter().enumerate() {
+                ranges[part.row + i] = wider(ranges[part.row + i], range.get());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Level;
+
+    /// 作業場所にゴミがあっても、どの組み合わせでも、素直に計算した結果と合うか
+    ///
+    /// # Safety
+    /// CPUが `V` の命令に対応していること。
+    unsafe fn attends<V: Simd>(level: Level) {
+        const W: usize = 32;
+        let mut seed = 1u32;
+        let mut random = |n: usize, size: f32| -> Vec<f32> {
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5) * size
+            };
+            (0..n).map(|_| next()).collect()
+        };
+        for start in [0, 1, 5, 47, 63, 64, 130] {
+            for rows in 1..=GROUP {
+                let len = start + rows;
+                let mut q = random(W * L, 8.0);
+                // 点数の差が大きい行も混ぜる。
+                q.iter_mut().step_by(L).for_each(|q| *q *= 20.0);
+                let (keys, values) = (random(len * W, 8.0), random(len * W, 2.0));
+                let mut scores = random(len * L, 1e9);
+                let mut out = vec![f32::NAN; rows * W];
+                let mut ranges = vec![[0.0; 2]; rows];
+                let to = out.as_mut_ptr();
+                // SAFETY: 行ごとに別の場所。命令への対応は呼び出し元が保証する。
+                unsafe {
+                    attend::<V>(&q, &keys, &values, start, W, &mut scores, &mut ranges, |i| to.add(i * W))
+                };
+                for (row, out) in out.chunks(W).enumerate() {
+                    let seen = start + row + 1;
+                    let score = |t: usize| -> f64 {
+                        let dot = |d| f64::from(q[d * L + row]) * f64::from(keys[t * W + d]);
+                        (0..W).map(dot).sum::<f64>() / (W as f64).sqrt()
+                    };
+                    let scores: Vec<f64> = (0..seen).map(score).collect();
+                    let top = scores.iter().copied().fold(f64::MIN, f64::max);
+                    let sum: f64 = scores.iter().map(|s| (s - top).exp()).sum();
+                    for (d, &x) in out.iter().enumerate() {
+                        let mix = |t: usize| (scores[t] - top).exp() / sum * f64::from(values[t * W + d]);
+                        let want: f64 = (0..seen).map(mix).sum();
+                        assert!(
+                            (f64::from(x) - want).abs() < 2e-5,
+                            "{level:?} {start}+{rows} {row}行 {d}: {x} {want}"
+                        );
+                    }
+                    let range = out.iter().fold([0.0f32; 2], |r, &x| [r[0].min(x), r[1].max(x)]);
+                    assert_eq!(range, ranges[row]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attention_is_right_for_every_shape() {
+        for level in Level::all() {
+            // SAFETY: allは、このCPUが対応しているものだけを返す。
+            unsafe {
+                match level {
+                    #[cfg(target_arch = "x86_64")]
+                    Level::Avx2 => attends::<crate::simd::Ymm>(level),
+                    #[cfg(target_arch = "x86_64")]
+                    Level::Vnni => attends::<crate::simd::Wide>(level),
+                    #[cfg(target_arch = "aarch64")]
+                    Level::Dot => attends::<crate::simd::Neon>(level),
+                    _ => attends::<crate::simd::Plain>(level),
+                }
+            }
+        }
     }
 }

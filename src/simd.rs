@@ -8,6 +8,9 @@ pub const L: usize = 16;
 /// # Safety
 /// どの関数も、CPUがその型の命令に対応しているときだけ呼べる。ポインタは、L個ぶん読み書きできること。
 pub unsafe trait Simd: Copy {
+    /// L個に使うレジスタの数
+    const REGISTERS: usize;
+
     unsafe fn splat(v: f32) -> Self;
     unsafe fn load(p: *const f32) -> Self;
     unsafe fn load_i32(p: *const i32) -> Self;
@@ -90,6 +93,8 @@ pub struct Plain([f32; L]);
 
 // SAFETY: 特別な命令を使わない。
 unsafe impl Simd for Plain {
+    const REGISTERS: usize = 4;
+
     #[inline(always)]
     unsafe fn splat(v: f32) -> Self {
         Plain([v; L])
@@ -180,6 +185,8 @@ mod x86 {
 
     // SAFETY: 命令への対応は、呼び出し元が保証する。
     unsafe impl Simd for Wide {
+        const REGISTERS: usize = 1;
+
         #[inline(always)]
         unsafe fn splat(v: f32) -> Self {
             Wide([unsafe { _mm512_set1_ps(v) }])
@@ -280,6 +287,8 @@ mod x86 {
 
     // SAFETY: 同上。
     unsafe impl Simd for Ymm {
+        const REGISTERS: usize = 2;
+
         #[inline(always)]
         unsafe fn splat(v: f32) -> Self {
             Ymm([unsafe { _mm256_set1_ps(v) }; 2])
@@ -386,6 +395,8 @@ mod arm {
 
     // SAFETY: NEONは、64ビットのArmでいつも使える。
     unsafe impl Simd for Neon {
+        const REGISTERS: usize = 4;
+
         #[inline(always)]
         unsafe fn splat(v: f32) -> Self {
             Neon([unsafe { vdupq_n_f32(v) }; 4])
