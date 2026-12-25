@@ -400,8 +400,8 @@ mod arm {
         }
         #[inline(always)]
         unsafe fn store(self, p: *mut f32) {
-            for i in 0..4 {
-                unsafe { vst1q_f32(p.add(i * 4), self.0[i]) };
+            for (i, v) in self.0.into_iter().enumerate() {
+                unsafe { vst1q_f32(p.add(i * 4), v) };
             }
         }
         #[inline(always)]

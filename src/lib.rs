@@ -1,4 +1,5 @@
 //! 日本語の会話モデル [Meguru-30M](https://huggingface.co/alfredplpl/Meguru-30M-onnx) の、CPU向けの推論エンジン。
+pub mod chat;
 pub mod engine;
 mod kernel;
 mod math;
@@ -7,9 +8,12 @@ pub mod model;
 pub mod onnx;
 mod pool;
 mod simd;
+pub mod tokenizer;
 
+pub use chat::{Chat, Options};
 pub use engine::{Level, Session};
 pub use model::Model;
+pub use tokenizer::Tokenizer;
 
 #[derive(Debug)]
 pub struct Error(String);

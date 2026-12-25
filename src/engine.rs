@@ -167,6 +167,10 @@ impl Session {
         }
     }
 
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
