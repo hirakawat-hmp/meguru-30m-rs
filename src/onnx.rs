@@ -6,6 +6,9 @@ use crate::{Error, Result};
 pub struct Node<'a> {
     pub op: &'a str,
     pub inputs: Vec<&'a str>,
+    outputs: Vec<&'a str>,
+    /// Constantの中身
+    value: Option<Tensor<'a>>,
 }
 
 #[derive(Default)]
@@ -113,7 +116,13 @@ pub fn read(file: &[u8]) -> Result<Graph<'_>> {
     fields(file, |n, v| match (n, v) {
         (7, Value::Bytes(b)) => fields(b, |n, v| {
             match (n, v) {
-                (1, Value::Bytes(b)) => graph.nodes.push(node(b)?),
+                (1, Value::Bytes(b)) => {
+                    let mut node = node(b)?;
+                    match (node.value.take(), node.outputs.first()) {
+                        (Some(value), Some(name)) => drop(graph.tensors.insert(name, value)),
+                        _ => graph.nodes.push(node),
+                    }
+                }
                 (5, Value::Bytes(b)) => {
                     let (name, tensor) = tensor(b)?;
                     graph.tensors.insert(name, tensor);
@@ -128,11 +137,18 @@ pub fn read(file: &[u8]) -> Result<Graph<'_>> {
 }
 
 fn node(b: &[u8]) -> Result<Node<'_>> {
-    let mut node = Node { op: "", inputs: Vec::new() };
+    let mut node = Node { op: "", inputs: Vec::new(), outputs: Vec::new(), value: None };
     fields(b, |n, v| {
         match (n, v) {
             (1, Value::Bytes(b)) => node.inputs.push(text(b)?),
+            (2, Value::Bytes(b)) => node.outputs.push(text(b)?),
             (4, Value::Bytes(b)) => node.op = text(b)?,
+            (5, Value::Bytes(b)) => fields(b, |n, v| {
+                if let (5, Value::Bytes(b)) = (n, v) {
+                    node.value = Some(tensor(b)?.1);
+                }
+                Ok(())
+            })?,
             _ => {}
         }
         Ok(())
