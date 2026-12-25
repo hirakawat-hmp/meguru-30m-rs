@@ -32,7 +32,7 @@ impl Tensor<'_> {
         if self.raw.is_empty() {
             return Ok(self.floats.clone());
         }
-        Ok(self.raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+        Ok(self.raw.as_chunks().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
     }
 
     pub fn int(&self) -> Result<Vec<i32>> {
@@ -147,7 +147,7 @@ fn tensor(b: &[u8]) -> Result<(&str, Tensor<'_>)> {
             (1, v) => ints(v, &mut dims)?,
             (2, Value::Int(v)) => t.kind = v,
             (4, Value::Bytes(b)) => {
-                t.floats.extend(b.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
+                t.floats.extend(b.as_chunks().0.iter().map(|&b| f32::from_le_bytes(b)));
             }
             (5, v) => ints(v, &mut t.ints)?,
             (8, Value::Bytes(b)) => name = text(b)?,
