@@ -28,6 +28,9 @@ pub struct Rows {
     pub stride: usize,
     pub rows: usize,
     pub out: *mut [i32; NR],
+    /// 計算と並行してL2に呼び込む、これから使う重みの場所と、その長さ(64バイトの何倍か)。1行だけの計算では使わない
+    pub ahead: *const i8,
+    pub lines: usize,
 }
 
 pub trait Cpu {
@@ -135,7 +138,11 @@ mod x86 {
                 return;
             }
             let mut acc = [[_mm512_setzero_si512(); 4]; R];
+            let some = r.lines.div_ceil(groups);
             for g in 0..groups {
+                for line in 0..some {
+                    _mm_prefetch::<_MM_HINT_T1>(r.ahead.wrapping_add((g * some + line) * 64));
+                }
                 let w = w.add(g * 256);
                 let w: [__m512i; 4] = std::array::from_fn(|c| _mm512_loadu_si512(w.add(c * 64).cast()));
                 for (row, acc) in acc.iter_mut().enumerate() {
@@ -192,6 +199,10 @@ mod x86 {
             for strip in (0..8).step_by(2) {
                 let mut acc = [[_mm256_setzero_si256(); 2]; R];
                 for g in 0..groups {
+                    let line = strip / 2 * groups + g;
+                    if line < r.lines {
+                        _mm_prefetch::<_MM_HINT_T1>(r.ahead.wrapping_add(line * 64));
+                    }
                     let w = [load(g, strip), load(g, strip + 1)];
                     for (row, acc) in acc.iter_mut().enumerate() {
                         let x = x(row, g);
@@ -222,7 +233,15 @@ mod x86 {
                 let block = start..p.groups.min(start + BLOCK);
                 for row in 0..r.rows {
                     // SAFETY: 呼び出し元の約束をそのまま渡す。
-                    unsafe { avx2(p, block.clone(), r.x.add(row * r.stride), r.out.add(row).cast()) }
+                    unsafe {
+                        // 次の重みを、行ごとに少しずつ呼び込む。
+                        let each = r.lines.div_ceil(p.groups.div_ceil(BLOCK) * r.rows);
+                        let from = (start / BLOCK * r.rows + row) * each;
+                        for line in from..from + each {
+                            _mm_prefetch::<_MM_HINT_T1>(r.ahead.wrapping_add(line * 64));
+                        }
+                        avx2(p, block.clone(), r.x.add(row * r.stride), r.out.add(row).cast())
+                    }
                 }
             }
         }
@@ -408,6 +427,17 @@ mod arm {
         }
     }
 
+    /// これから使う重みを、`parts` 回に分けて呼び込むうちの `part` 回目
+    #[inline(always)]
+    unsafe fn fetch(r: &Rows, part: usize, parts: usize) {
+        let each = r.lines.div_ceil(parts);
+        for line in part * each..(part + 1) * each {
+            let at = r.ahead.wrapping_add(line * 64);
+            // SAFETY: 呼び込みは、読めない場所を指しても何も起きない。
+            unsafe { asm!("prfm pldl2keep, [{}]", in(reg) at, options(nostack, preserves_flags, readonly)) };
+        }
+    }
+
     /// 16列ずつ、数行をまとめて掛ける。足し先がレジスタに収まり、重みを読む回数が行数分の1になる。
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn dots<const R: usize>(w: *const i8, groups: usize, r: Rows) {
@@ -424,6 +454,7 @@ mod arm {
                     }
                 }
                 for strip in 0..4 {
+                    fetch(&r, start / BLOCK * 4 + strip, groups.div_ceil(BLOCK) * 4);
                     let w = w.add(start * 256 + strip * 64);
                     let out = out.add(strip * 16);
                     let mut acc = [[vdupq_n_s32(0); 4]; R];
@@ -468,6 +499,7 @@ mod arm {
                     }
                 }
                 for strip in 0..8 {
+                    fetch(&r, start / BLOCK * 8 + strip, groups.div_ceil(BLOCK) * 8);
                     let w = w.add(start * 256 + strip * 32);
                     let out = out.add(strip * 8);
                     let mut acc = [[vdupq_n_s32(0); 4]; P];
@@ -659,7 +691,19 @@ mod tests {
                     let panel = Panel { w: w.as_ptr(), groups, peaks: peaks.as_ptr() };
                     let mut out = [[0; NR]; ROWS];
                     // SAFETY: 大きさは合っていて、呼び出し元が命令への対応を確かめた。
-                    unsafe { C::panel(panel, Rows { x: x.as_ptr(), stride, rows, out: out.as_mut_ptr() }) };
+                    unsafe {
+                        C::panel(
+                            panel,
+                            Rows {
+                                x: x.as_ptr(),
+                                stride,
+                                rows,
+                                out: out.as_mut_ptr(),
+                                ahead: w.as_ptr(),
+                                lines: groups,
+                            },
+                        )
+                    };
                     C::finish();
                     for row in 0..rows {
                         for o in 0..NR {

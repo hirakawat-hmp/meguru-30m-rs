@@ -615,12 +615,24 @@ unsafe fn product<C: Cpu>(
     assert!(stride >= m.groups() * 4 && C::ROWS <= ROWS);
     let (sums, widths) = (&m.sums[panel * NR..][..NR], &m.scale[panel * NR..][..NR]);
     let mut acc = [std::mem::MaybeUninit::<[i32; NR]>::uninit(); ROWS];
+    // 同じ重みを何度か使う間に、次のパネルを呼び込んでおく。最後のパネルの次は、領域の外を指すが読まない。
+    let p = m.panel(panel);
+    let (times, all) = (scales.len().div_ceil(C::ROWS), p.groups * 4);
+    let lines = if scales.len() < 4 { 0 } else { all.div_ceil(times) };
     for (block, scales) in scales.chunks(C::ROWS).enumerate() {
         let start = block * C::ROWS;
         let rows = scales.len();
-        let x = Rows { x: bytes[start * stride..].as_ptr(), stride, rows, out: acc.as_mut_ptr().cast() };
+        let ahead = p.w.wrapping_add((all + block * lines) * 64);
+        let x = Rows {
+            x: bytes[start * stride..].as_ptr(),
+            stride,
+            rows,
+            out: acc.as_mut_ptr().cast(),
+            ahead,
+            lines,
+        };
         // SAFETY: 大きさは確かめた。命令への対応は呼び出し元が保証する。
-        unsafe { C::panel(m.panel(panel), x) };
+        unsafe { C::panel(p, x) };
         for (row, (acc, &(scale, zero))) in acc.iter_mut().zip(scales).enumerate() {
             // SAFETY: panelがrows行ぶん書いた。
             let acc = unsafe { acc.assume_init_mut() };
