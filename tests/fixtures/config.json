@@ -1,0 +1,1 @@
+{"vocab": 301, "d": 64, "heads": 4, "ffn": 112, "recur_layers": 2, "loops": 3, "ctx": 64}
